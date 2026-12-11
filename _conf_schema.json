@@ -1,0 +1,276 @@
+{
+  "enable": {
+    "description": "启用 Comfy Bridge 服务",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后不监听端口、不响应 /文生图 及其兼容别名 /生图。"
+  },
+  "bind_host": {
+    "description": "服务绑定地址",
+    "type": "string",
+    "default": "127.0.0.1",
+    "hint": "桌面端从本机主动连接时填 127.0.0.1 即可。局域网连接请改绑定地址并使用 TLS。"
+  },
+  "port": {
+    "description": "服务端口",
+    "type": "int",
+    "default": 8765,
+    "hint": "需要与桌面端「AstrBot 服务地址」的端口一致；确保防火墙只对你信任的来源开放。"
+  },
+  "tls_cert_path": {
+    "description": "TLS 证书链路径",
+    "type": "string",
+    "default": "",
+    "hint": "PEM 格式，包含服务器证书及中间证书。与私钥必须同时配置；生产环境必填。"
+  },
+  "tls_key_path": {
+    "description": "TLS 私钥路径",
+    "type": "string",
+    "default": "",
+    "hint": "PEM 格式私钥，不要放在公开目录。与证书链必须同时配置。"
+  },
+  "allow_http_localhost": {
+    "description": "允许本机明文 HTTP 测试",
+    "type": "bool",
+    "default": false,
+    "hint": "仅当绑定回环地址时可用。生产环境保持关闭，必须使用 TLS。"
+  },
+  "bearer_token": {
+    "description": "共享 Bearer Token",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "至少 24 字符，服务器与桌面端填同一值。建议用本地命令生成后粘贴，不要发到聊天里；本插件不会把 token 写日志。"
+  },
+  "qq_whitelist": {
+    "description": "QQ 用户白名单（aiocqhttp QQ 号 / qq_official OpenID）",
+    "type": "text",
+    "default": "",
+    "hint": "每行一个标识，也支持逗号/空格分隔。aiocqhttp 填 QQ 号；qq_official 的 C2C/群聊填 OpenID（message.author.user_openid，不是 QQ 号），频道消息填频道用户 ID。两种平台可混填，按 get_sender_id() 精确匹配。为空时 /文生图、/生图 默认禁用（不会放行所有人）。配置了 qq_official_accounts 后，QQ 官方账号改用自己的白名单，本项仅继续服务 aiocqhttp。"
+  },
+  "qq_official_accounts": {
+    "description": "QQ 官方生图账号（按适配器 ID 独立启用/白名单）",
+    "type": "template_list",
+    "default": [],
+    "templates": {
+      "qq_official_account": {
+        "name": "QQ 官方生图账号",
+        "display_item": "platform_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "platform_id": {
+            "description": "适配器实例 ID",
+            "type": "string",
+            "default": "",
+            "hint": "WebUI 平台配置里的唯一 ID，例如 QQBot、DeepSeek；不是平台类型 qq_official。"
+          },
+          "enable": {
+            "description": "启用该账号的生图功能",
+            "type": "bool",
+            "default": true
+          },
+          "user_openids": {
+            "description": "该账号允许的用户 OpenID 白名单",
+            "type": "text",
+            "default": "",
+            "hint": "每行一个，也支持逗号/空格分隔；用 /sid 获取各账号下的 OpenID。空白名单会安全拒绝该账号。"
+          }
+        }
+      }
+    },
+    "hint": "留空（默认）时沿用 qq_whitelist。添加任意条目后，QQ 官方只允许 platform_id 明确匹配、enable=true 且 OpenID 白名单非空的账号；空/重复/缺失 platform_id 的条目安全拒绝，诊断不输出 OpenID。aiocqhttp 不受影响，仍用 qq_whitelist。"
+  },
+  "qq_accounts": {
+    "description": "QQ 账号独立白名单（aiocqhttp 多开账号）",
+    "type": "template_list",
+    "default": [],
+    "templates": {
+      "qq_account": {
+        "name": "QQ 生图账号",
+        "display_item": "platform_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "platform_id": {
+            "description": "适配器实例 ID",
+            "type": "string",
+            "default": "",
+            "hint": "WebUI 平台配置里的唯一 ID（例如 aiocqhttp、napcat、小号）；不是平台类型 aiocqhttp。"
+          },
+          "enable": {
+            "description": "启用该账号的生图功能",
+            "type": "bool",
+            "default": true
+          },
+          "users": {
+            "description": "该账号允许的 QQ 号白名单",
+            "type": "text",
+            "default": "",
+            "hint": "每行一个 QQ 号，也支持逗号/空格分隔。留空（默认）时 aiocqhttp 继续沿用 qq_whitelist；添加任意条目后，aiocqhttp 只允许 platform_id 明确匹配、enable=true 且白名单非空的账号，空/重复/缺 ID 的条目安全拒绝。在群里发 /生图授权 我 可自动把你自己写进对应账号。"
+          }
+        }
+      }
+    },
+    "hint": "用于同一台 AstrBot 接入多个 QQ 号（多个 aiocqhttp 适配器实例）时分别授权。QQ 官方账号请继续使用上一项 qq_official_accounts。"
+  },
+  "qq_group_whitelist": {
+    "description": "群聊白名单（按适配器 ID + 群号独立授权）",
+    "type": "template_list",
+    "default": [],
+    "templates": {
+      "qq_group": {
+        "name": "白名单群聊",
+        "display_item": "group_name",
+        "hide_hint_in_list": true,
+        "items": {
+          "group_name": {
+            "description": "群名/备注（仅展示）",
+            "type": "string",
+            "default": "",
+            "hint": "留空时列表只显示群号；可用 /生图授权 本群 自动填写。"
+          },
+          "platform_id": {
+            "description": "适配器实例 ID",
+            "type": "string",
+            "default": "",
+            "hint": "该群所在的适配器实例 ID，例如 aiocqhttp、QQBot；用 /生图授权 本群 自动填写。"
+          },
+          "group_id": {
+            "description": "群号 / 群 OpenID",
+            "type": "string",
+            "default": "",
+            "hint": "aiocqhttp 填 QQ 群号；qq_official 填群 OpenID（GroupMessage 会话里的 group_openid）。用 /生图授权 本群 自动填写。"
+          },
+          "enable": {
+            "description": "启用该群",
+            "type": "bool",
+            "default": true
+          },
+          "mode": {
+            "description": "群内授权模式",
+            "type": "string",
+            "default": "all",
+            "options": ["all", "members"],
+            "labels": ["群内所有人可用（仅在该群内）", "仅群内指定成员可用"],
+            "hint": "all：该群内任何人可用生图，权限不外溢到私聊或其它群；members：只有下面的成员名单可用。"
+          },
+          "members": {
+            "description": "允许的成员（仅「仅群内指定成员」模式生效）",
+            "type": "text",
+            "default": "",
+            "hint": "每行一个 sender id：aiocqhttp 是 QQ 号，qq_official 是用户 OpenID。用 /生图授权 成员 自动读取群成员并按序号添加；mode=members 且名单为空时该群谁都不能用（安全拒绝）。"
+          }
+        }
+      }
+    },
+    "hint": "群白名单只在该群内生效：all 放行群内所有人，members 只放行名单内成员。未列入白名单的群仍按用户白名单判定（旧行为不变）。在目标群里用 /生图授权 本群 可自动读取适配器 ID 与群号并写入这里；用 /生图授权 群 可从会话记录里挑群。"
+  },
+  "acl_admins": {
+    "description": "额外授权管理员（可用 /生图授权）",
+    "type": "text",
+    "default": "",
+    "hint": "每行一个 sender id（aiocqhttp 是 QQ 号，qq_official 是 OpenID）；多账号部署可写 适配器ID:sender 精确到某个账号。留空时只有 AstrBot 管理员可用 /生图授权。该列表只影响授权指令，不影响生图额度。"
+  },
+  "enable_ai_image_tool": {
+    "description": "启用 AI 生图工具（LLM 工具 + Skill）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭以保证安全。开启后模型只能在白名单用户当前消息明确、直接要求生成/画图时调用 comfy_bridge_generate_image；仍需通过账号/用户白名单、明确意图、同一消息去重和服务/队列规则。任务完成会异步发送图片。"
+  },
+  "enable_image_review": {
+    "description": "启用生图人工审核（默认关闭）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，非 AstrBot 管理员的生图结果先进入待审：原会话只收到“正在审核”，审核通过前不会发送图片、附件、预览/原图链接，也不能公开读取。AstrBot 管理员（event.is_admin）免审。审核功能开启但收件人配置无效时，会安全拒绝非管理员的新任务，不创建图片。"
+  },
+  "desktop_review_only": {
+    "description": "仅软件审核（关闭 QQ 审核取图与通过/驳回）",
+    "type": "bool",
+    "default": false,
+    "hint": "仅当 enable_image_review 开启时生效。false（默认，混合模式）：保留原有 QQ 审核收件箱、/生图待审、/生图审核，同时桌面端「审核」页可用；没有桌面审核密钥的旧部署继续只走 QQ。true：管理员和已知审核人在内都不能通过 QQ 取待审图或 approve/reject，也不发 QQ 审核收件箱消息，只向原生成会话发正在审核、通过后图片/驳回文本；/生图领取 仍可用。仅软件审核不要求 QQ 收件箱，但必须配置有效的独立桌面审核密钥，否则非管理员任务 fail closed。"
+  },
+  "image_review_umo": {
+    "description": "审核私聊目标（/sid 的完整 UMO）",
+    "type": "string",
+    "default": "",
+    "hint": "必须是受支持平台的私聊 UMO，例如 aiocqhttp:FriendMessage:<QQ号>、qq_official:FriendMessage:<OpenID>，首段也可能是适配器实例 ID（如 QQBot、DeepSeek）。请在审核员私聊会话里发送 AstrBot 内置 /sid 获取完整 UMO 后原样粘贴；不要填群号或普通 QQ 号。只接受 FriendMessage 私聊，群聊 UMO 会 fail closed。不要使用真实 UID 写进仓库/文档。"
+  },
+  "image_review_inbox_umo": {
+    "description": "可选：统一审核收件箱（覆盖所有生成账号）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时使用 image_review_umo。填写后，无论任务来自 aiocqhttp 还是哪个 qq_official 账号，都只把待审照片/通知送到这个私聊 UMO，适合两个生成账号共用同一个 DeepSeek 审核收件箱。必须也是 /sid 的完整私聊 UMO。配置无效时 fail closed。"
+  },
+  "desktop_review_key": {
+    "description": "桌面审核独立密钥（高熵，至少 24 字符）",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "与工作器 bearer_token、网页 token 完全独立，只用于桌面端「审核」页的待审列表/图片/通过/驳回；不能与 bearer_token 相同。留空时桌面审核 API 禁用，混合模式仍可用 QQ 审核；仅软件审核模式则 fail closed。建议用本地命令生成高熵随机值（例如 python -c \"import secrets;print(secrets.token_urlsafe(32))\"），与桌面端配置页的独立审核密钥填同一值。插件不会把完整密钥写入日志；桌面端读取配置时只返回“是否已设置”。"
+  },
+  "max_prompt_chars": {
+    "description": "正面 + 负面提示词合计最大字符数",
+    "type": "int",
+    "default": 400,
+    "hint": "同时限制 QQ 指令长度与协议入队长度（正面 + 负面合计），防止超长消息占满队列；仅负面任务允许正面为空。"
+  },
+  "list_page_size": {
+    "description": "生图列表每页任务数",
+    "type": "int",
+    "default": 6,
+    "hint": "范围 1-8，默认 6，兼顾 QQ 单条消息长度。活动任务优先，可用 /生图列表 [页码] 翻页。"
+  },
+  "max_queue_size": {
+    "description": "队列总上限（等待 + 生成中）",
+    "type": "int",
+    "default": 20,
+    "hint": "达到上限后新任务会被拒绝，避免无限积压。"
+  },
+  "max_pending_per_user": {
+    "description": "单个用户同时在途任务上限",
+    "type": "int",
+    "default": 2,
+    "hint": "防止一个用户刷满队列。"
+  },
+  "task_timeout_seconds": {
+    "description": "单任务总超时（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "从入队开始计时。桌面端的生成超时应小于此值，避免生成完成后服务端已判超时。"
+  },
+  "lease_seconds": {
+    "description": "工作器租约时长（秒）",
+    "type": "int",
+    "default": 90,
+    "hint": "桌面端每 10 秒心跳续租；租约过期会重排队或判失败，迟到结果会被拒绝。"
+  },
+  "max_upload_mb": {
+    "description": "结果图片上传上限（MB）",
+    "type": "int",
+    "default": 15,
+    "hint": "只接受 PNG/JPEG；超过上限的请求返回 413。"
+  },
+  "result_ttl_seconds": {
+    "description": "结果文件保留时间（秒）",
+    "type": "int",
+    "default": 3600,
+    "hint": "配置 public_result_base_url 时，成功结果保留到该时长供预览/原图下载；未配置时发送给 QQ 后立即删除。未送达的临时结果最多保留这么久。"
+  },
+  "public_result_base_url": {
+    "description": "公开结果链接前缀（HTTPS，默认关闭）",
+    "type": "string",
+    "default": "",
+    "hint": "留空关闭：沿用旧结果投递，发完立即删除原图，/生图下载 不可用，QQ 已受理继续用原指令按钮/纯文本。填写已有 HTTPS 反代前缀，例如 https://bot.example.com/comfy-bridge（Caddy handle_path /comfy-bridge/*）。必须为 https，不能带账号密码/查询串/片段；链接只由此配置拼出，绝不读取 HTTP Host。启用后 QQ 官方成功任务优先把重编码缩略图上传为 QQ 素材（qqbot-media://image/v1/）发完成卡片；私聊和群聊的「原图下载」按钮都用 5 分钟签名 HTTPS 直链（action.type=0，只跳转下载，不自动发送 /生图下载 指令）；群内可见卡片的人也能在有效期内下载。原图预览链接 10 分钟、下载链接 5 分钟有效。同一前缀还启用 QQ 官方「已受理」内置状态网页：私聊/群聊按钮打开只读网页，网页授权独立于工作器 bearer，默认 30 分钟、fragment 传递、过期停止刷新；未配置前缀时不签发网页链接。"
+  },
+  "worker_online_seconds": {
+    "description": "工作器在线判定（秒）",
+    "type": "int",
+    "default": 35,
+    "hint": "超过这么久没有心跳就视为离线；桌面端建议每 10 秒心跳。"
+  },
+  "allow_offline_queue": {
+    "description": "允许离线排队",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭：没有在线桌面工作器时 /文生图 与 /生图 会直接拒绝，请先启动并连接桌面端后重试。开启后保持旧行为：桌面端离线时也可先排队，等连接后再领取。"
+  }
+}

@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# 本地跑测试时的临时日志（tests/ 才是正式用例）
+test_baseline.log

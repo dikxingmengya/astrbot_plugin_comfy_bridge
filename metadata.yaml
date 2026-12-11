@@ -1,0 +1,147 @@
+name: astrbot_plugin_comfy_bridge
+display_name: Comfy Bridge 生图
+desc: >
+  在 AstrBot 内启动独立的 TLS 任务服务，把 QQ 的 /文生图 请求交给本机 Windows
+  桌面工作器（comfy-bridge-desktop）。/生图 是同默认档位的兼容别名：V4 + 快速+修手
+  + 系统质量词；支持 --model v4|v3.1|realvisxl、--profile fast|fast-hands|hd-hands、
+  --no-system 及短开关，写实模型仅支持 fast。支持中文正文与「少女 -模糊」「- 模糊」
+  正负词分隔、负面原文透传、正负合计长度限制和仅负面任务。claim 协议新增
+  capabilities=anime_presets_v1 与结构化 generation；老客户端只能领传统任务，
+  队首为新版且客户端无能力时保留 FIFO。另支持 asset_history_v1：只有声明该能力
+  的已认证 claim 才附带可选 requester（发送者 id + 长度受限的平台昵称，无昵称时
+  name 为 null），其它查询、日志与旧客户端都看不到。支持 aiocqhttp 与 QQ 官方
+  （qq_official），bearer token 鉴权、QQ 白名单、有界队列、单并发、租约/心跳/
+  超时、重复结果幂等、/生图状态、/生图列表（每条只显示短 ID 与状态，排队只显示
+  全局名次，生成中显示已耗时与真实采样百分比、首个采样事件前显示「等待采样」且
+  不按时间估算，终态不显示提示词/原因/终态耗时）以及 /生图菜单（别名
+  /文生图菜单；只保留标题、补提示词说明和 /生图用法入口，QQ 官方 Markdown +
+  10 个按钮按 2 个/行排 5 行，
+  标签不超过 14 个半角单位，失败降级同样简短的纯文本）。/生图用法（别名
+  /文生图用法）裸命令或 ? 列出全部用户指令索引；`? 指令名`、`指令名` 或带前导
+  / 的指令名返回单条指令详情；文生图详情复用参数说明。已知生成参数错误只回具体错处
+  （未知/非法参数、缺值、缺提示词、过长、列表非法页码；长参数后紧跟已知选项报
+  缺少取值；超长全数字页码也走错误回复），QQ 官方富卡正文只放错处，同一行附
+  enter=true 的「查看用法」（/生图用法 ? 指令名）与「菜单」（/生图菜单）两个按钮；
+  纯文本回退才追加可手动发送的用法命令且不重复回复。/生图用法未知目标同样走
+  双按钮错误路径。/生图参数（别名
+  /文生图参数）保持原有行为，单独返回默认 v4 + fast-hands + 系统质量词、英文
+  长参数/短开关、两个动漫模型三档、realvisxl 仅 fast、正负词写法与短/长示例。
+  新增 allow_offline_queue 布尔配置（默认 false）：没有 claim/心跳活跃窗口内的
+  在线桌面工作器时，/文生图 与 /生图 直接回复「未受理：桌面工作器离线。请启动并
+  连接桌面端后重试。」且不创建任务/计数/受理/结果投递；开启后保持旧的可离线排队
+  行为，在线繁忙时仍可排队。QQ 官方「已受理」与同一条 Markdown + 列表/状态
+  2 个快捷按钮一起被动回复，正文按发送前快照统一为「图片正在排队」或
+  「图片正在生成」，富消息失败时纯文本同文案且不重复受理。空白名单默认禁用。
+  新增可选 public_result_base_url（默认空，必须 https）：从已有 HTTPS 反代前缀
+  生成进程内签名的短时公开链接，绝不从 HTTP Host 拼。配置后 QQ 官方成功任务
+  优先用发起账号的 event.bot.api._http 与 botpy Route 走 QQ 原生 Markdown
+  图片素材：POST /v2/media-images/prepare → 腾讯 COS 预签名 HTTPS PUT（仅
+  443、*.cos.*.myqcloud.com、无重定向、不带 token/cookie、限时）→ complete
+  （md5=去引号 ETag），正文用 qqbot-media://image/v1/ 引用并带实际尺寸；
+  发送卡片时直发 _http.request(Route(...), json=payload) 以支持顶层
+  force_verify_image_resource 并保留 msg_seq 撞号重试，素材按同账号清理，
+  失败也清理本次已确认素材。素材不可用时才尝试受平台校验的 HTTPS 外链；
+  否则回退原生图片消息，不发明知会破的卡片。完成卡片同一行「菜单」「原图
+  下载」两个按钮；私聊和群聊都签 5 分钟签名 HTTPS 直链（action.type=0，仅
+  跳转下载，不自动发送 /生图下载 指令）。富消息失败、未配置或非 QQ 适配器
+  仍发原有文字+原图
+  （启用时附手动 /生图下载 完整编号），不会只发完成文案而丢图，失败/超时
+  旧行为不变。新增 /生图下载 <任务ID>：支持列表 8 位短
+  ID（冲突提示用完整编号），沿用 QQ 白名单并只解析本人、已完成、保留期内且
+  原图存在的任务；外人/过期不可枚举。返回 5 分钟 HTTPS 下载链接，GET/HEAD
+  公开路由需验证 purpose/task/exp 签名，下载以 Content-Disposition: attachment
+  返回原始 PNG/JPEG 字节，预览按原宽高比生成 10 分钟有效、无原图元数据的有界
+  缩略图（异步 offload，Pillow 缺包/解码失败回退原图）；其它 /v1 API 仍全部
+  要求 bearer。启用时原图保留到 result_ttl_seconds 并由现有定期/关闭回收，
+  未配置时保持发完释放。已加入 /生图用法 索引与详情。
+  公开链接进一步加固：签名必须是 43 位 base64url ASCII，exp 只接受 ASCII 十进制，
+  非 ASCII/超长输入统一拒绝而不是抛异常；缩略图从全新像素图重编码并清空 info，
+  剥离 EXIF/ICC/PNG 文本；公开读取有界并发并以 max_upload_bytes 限制单次读取。
+  新增 qq_official_accounts template_list：按适配器 platform_id（例如 QQBot、
+  DeepSeek）独立启用与 OpenID 白名单；空配置沿用 qq_whitelist，配置后官方只允许
+  明确匹配的账号，空/重复/漏 ID 安全拒绝且诊断不含 OpenID；aiocqhttp 兼容旧配置。
+  提交、/生图列表、/生图状态、/生图下载按适配器 ID+sender 隔离，claim 的
+  requester.id 仍为原始 ID，worker 协议不变。新增 enable_ai_image_tool（默认关闭）：
+  内置 skills/comfy-bridge-image/SKILL.md 与 comfy_bridge_generate_image llm_tool；
+  只有白名单用户当前消息明确直接要求生图时才入队，拒绝用法询问/讨论/引文/否定，
+  同一原消息最多一次成功排队。原始消息只用于授权触发：AI 可按用户创意自主
+  重写/翻译/补充甚至替换提示词，拥护用户明确约束，按动漫/写实题材自选 v4/
+  v3.1/realvisxl 与档位，并可自行生成负面词；手动 /文生图 逻辑不变，结构化
+  正负词与英文 model/profile 默认 v4+fast-hands，共用队列/离线/上限/异步投递
+  与受理 ACK，不进入 LLM 递归、不双发受理、不伪称完成。
+  新增 enable_image_review（默认 false）：非 AstrBot 管理员任务在入队时记录
+  需审核，生成完成后原会话只收到一次“正在审核”，审核通过前不发图片/附件/
+  预览或原图 URL，也不能下载或公开读取；管理员免审只认可信事件的 is_admin。
+  审核私聊目标使用 /sid 的完整 UMO（FriendMessage），可用可选统一收件箱覆盖
+  多个生成账号（含 QQBot/DeepSeek 等适配器实例 ID，支持 aiocqhttp 与
+  qq_official）。结果先尝试用审核人账号的 QQ 原生素材 Markdown 卡私聊发送图片
+  与通过/驳回按钮，主动失败再退回照片/命令；审核人可在私聊用
+  /生图待审 查看列表，或用 /生图待审 <任务ID> 逐项拉取照片与按钮，
+  /生图审核 <完整ID或唯一短ID> approve|reject 原子决定一次。源会话
+  「正在审核」通知尝试结束前不放行审核。通过后按原路径投递，自动发送失败时
+  原用户可在相同 UMO 用 /生图领取 <id> 补领；驳回立即释放图片并通知原会话。
+  list/status 简洁显示审核中/已驳回/待领取，待审与待领取结果受 TTL 和定期
+  清理约束；审核配置错误或收件人不可达时 fail closed，不向原会话发图。
+  v0.4.10 新增内置轻量状态网页：配置 public_result_base_url 后，QQ 官方私聊/
+  群聊「已受理」的「任务列表」「状态」按钮改为打开同一枚只读网页授权下的两个
+  视图；私聊绑定 owner_scope + sender，只显示本人任务与服务聚合状态；群聊只
+  绑定本次受理任务 ID，显示「当前任务」和该单条任务/服务聚合状态，不显示该
+  用户其它任务或他人任务，链接作为群内可共享的本次任务入口。授权码是 43 字符
+  高熵随机串，放在 URL fragment 并立即从地址栏移除、刷新用 sessionStorage；经
+  独立网页 bearer 认证，默认 30 分钟、进程内存有界回收，与工作器 bearer 互不
+  通用。网页只投影短 ID、状态、全局排队名次、真实采样百分比与耗时，不输出
+  提示词、OpenID/用户标识、worker ID、文件路径或错误原文；预览走同源受鉴权
+  二进制 API（fetch+blob，CSP 限定同源/blob），每次复用 resolve_download/
+  result_for_link 审核通过、完成与 TTL 门禁，待审/驳回/未完成/过期不可取图。
+  仅注册 5 条 /v1/ui/ 路由，静态 HTML/CSS/原生 JS 相对 URL、浅色响应式、两视图、
+  键盘页签、约 5 秒轮询、后台暂停、过期停止；所有 UI 响应 no-store，无外部资源/
+  内联脚本/不可信 innerHTML；未配置前缀、旧/非支持适配器或频道未知时保留原
+  指令按钮/纯文本，直接 /生图列表 /生图状态 文本不变，手动与 AI 共用 ACK。
+  v0.4.11 新增桌面生图审核：保留 enable_image_review 总开关与原有 QQ 审核链路，
+  新增 desktop_review_only「仅软件审核」（默认 false）。仅软件模式不要求 QQ
+  审核收件箱，QQ 侧（含管理员/已知审核人）不能取待审图或 approve/reject、不发
+  QQ 审核收件箱消息，只向原生成会话发“正在审核”、通过后图片/驳回文本，/生图
+  领取继续可用；非管理员任务在独立审核密钥无效时 fail closed，管理员仍免审。
+  混合模式没有新密钥时保持升级兼容，仅 QQ 可审；独立桌面密钥或有效 QQ 目标
+  任一方可用即可受理。新增 desktop_review_key 高熵独立密钥（与工作器 bearer/
+  网页 token 不通用，相同则不能作为审核凭证）；桌面 API 固定为
+  GET /v1/review/pending、GET /v1/review/pending/{id}/image、
+  POST /v1/review/pending/{id}/decision，使用独立 Authorization Bearer 常量
+  时间比较，不在通用 bearer 白名单内。QQ 命令与桌面 API 共用同一“原子决定 +
+  后续投递”方法：并发审批只有一次决定获胜，通过后必须自动发回原会话，失败
+  保留 /生图领取；仅软件审核状态不产生 QQ 审核窗口，readiness 仍先发原会话
+  文字、再开放桌面审核。桌面端新增「审核」页（待审列表、受控 base64 预览、
+  通过/驳回、手动刷新与隐藏暂停轮询）、独立审核密钥密码输入与 redaction；
+  待审图不暴露提示词、用户名或绝对路径，也不使用公网图片链接。
+  v0.4.12 新增群聊级授权：qq_group_whitelist 按适配器 platform_id + 群号授权，
+  mode=all 表示该群内所有人可用（权限只在该群内，不外溢到私聊或其它群），
+  mode=members 表示仅 members 名单内成员可用，名单为空即安全拒绝；判定顺序为
+  群白名单 → 账号独立白名单 → 旧 qq_whitelist，未列入的群保持旧行为。
+  新增 qq_accounts：aiocqhttp 多开账号按 platform_id 独立启用与 QQ 号白名单，
+  留空沿用 qq_whitelist，配置后只允许明确匹配的账号。新增 acl_admins：
+  AstrBot 管理员之外的额外授权管理员（sender 或 适配器ID:sender）。
+  新增 /生图授权（别名 /生图权限）：裸命令回显平台、适配器 ID、群号、sender
+  与授权来源；本群 [全部|指定] 自动读取群号与群名并写入群白名单；成员 自动
+  读取群成员（OneBot get_group_member_list，官方群退回最近被拒绝的成员）并按
+  序号/@/ID 加入名单；群 从 AstrBot 会话记录自动列出群聊会话并按序号加白名单
+  （不需要人在群里）；我 把发送者写进当前账号白名单或 qq_whitelist；列表 显示
+  账号/群条目与序号；移除 本群/我/群 <序号> 撤销授权。所有写入直接改插件配置
+  并 save_config() 后立即重载内存状态，不需要手填 UID；诊断与回执不回显白名单
+  内容，被拒 sender 仅在内存中按群有界缓存。
+  v0.4.13 审核可读性与按钮配色：待审 QQ 卡与 /生图待审 列表在任务短 ID 之外
+  显示「生成人：昵称（QQ 号 / OpenID）」与「会话：群聊 群名（群号 / 群 OpenID）」
+  或「会话：私聊」，昵称/群名转义并限长（≤64 字符），群名只用事件自带
+  group_name、不额外调平台 API；审核卡的「通过」保持蓝底白字（style 4），
+  「驳回」改为白底红字（style 3）并带 ✅/🚫 前缀，让危险操作一眼可分。
+  入队时记录 chat_type / 群号 / 群名（裁剪后保存，不进 claim 协议），
+  桌面审核接口 GET /v1/review/pending 增加 platform / requester_id /
+  requester_name / chat_type / group_id / group_name 字段，仍不含提示词、
+  原始消息、凭据与绝对路径；旧的桌面端忽略未知字段，可先升级插件。
+version: v0.4.13
+author: Drest
+repo: https://github.com/dikxingmengya/astrbot_plugin_comfy_bridge
+short_desc: QQ 文生图桥：群/多账号独立白名单、人工/桌面审核、状态网页、QQ 素材完成卡片、AI 生图、原图下载与本机 ComfyUI
+support_platforms:
+  - aiocqhttp
+  - qq_official
+astrbot_version: ">=4.24,<5"
