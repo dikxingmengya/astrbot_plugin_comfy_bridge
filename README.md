@@ -3,7 +3,8 @@
 当前版本：`v0.4.13`。
 
 在 AstrBot 进程内启动一个独立的 aiohttp TLS 服务，把 QQ 的 `/文生图` 请求交给
-本机 Windows 桌面工作器（`comfy-bridge-desktop`）。工作器主动连接本服务，复用
+本机 Windows 桌面工作器（[`comfy-bridge-desktop`](https://github.com/dikxingmengya/comfy-bridge-desktop)）。
+工作器主动连接本服务，复用
 本机 ComfyUI 执行工作流并回传 PNG/JPEG；插件把结果发回原会话。工作器还可通过
 心跳上报当前采样节点进度，供 `/生图列表` 显示「采样 nn%」。
 
