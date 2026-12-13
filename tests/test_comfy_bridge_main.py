@@ -141,6 +141,7 @@ from astrbot_plugin_comfy_bridge import main as bridge_main  # noqa: E402
 from astrbot_plugin_comfy_bridge.comfy_bridge_queue import (  # noqa: E402
     CAPABILITY_ANIME_PRESETS_V1,
     CAPABILITY_ASSET_HISTORY_V1,
+    CAPABILITY_SIZES_V1,
     GENERATION_MODEL_ANIMAGINE_V4,
     GENERATION_MODEL_ANIMAGINE_V31,
     GENERATION_MODEL_REALVISXL,
@@ -2132,6 +2133,140 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("图片正在生成", yielded[0].text)
         self.assertNotIn("图片正在排队", yielded[0].text)
 
+    async def test_generate_command_size_presets_and_custom_pixels(self) -> None:
+        await self._register_worker()
+
+        preset = FakeEvent("aiocqhttp", "10001", "/文生图 --size 竖图 少女")
+        [item async for item in self.plugin.generate_image(preset)]
+        task = next(iter(self.plugin._queue._tasks.values()))
+        assert task.generation is not None
+        self.assertEqual((task.generation.width, task.generation.height), (832, 1216))
+
+        self.plugin._queue._tasks.clear()
+        custom = FakeEvent("aiocqhttp", "10001", "/生图 -s 1024x768 猫")
+        [item async for item in self.plugin.generate_image(custom)]
+        task = next(iter(self.plugin._queue._tasks.values()))
+        assert task.generation is not None
+        self.assertEqual((task.generation.width, task.generation.height), (1024, 768))
+
+        self.plugin._queue._tasks.clear()
+        plain = FakeEvent("aiocqhttp", "10001", "/文生图 猫")
+        [item async for item in self.plugin.generate_image(plain)]
+        task = next(iter(self.plugin._queue._tasks.values()))
+        assert task.generation is not None
+        self.assertFalse(task.generation.has_size)
+
+    async def test_generate_command_size_respects_configured_limits(self) -> None:
+        self.plugin.config["max_image_width"] = 1024
+        self.plugin.config["max_image_height"] = 1024
+        self.plugin._apply_size_config()
+        await self._register_worker()
+
+        event = FakeEvent("aiocqhttp", "10001", "/文生图 --size 竖图 少女")
+        replies = [item async for item in self.plugin.generate_image(event)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("尺寸太大", replies[0].text)
+        self.assertEqual(len(self.plugin._queue._tasks), 0)
+
+    async def test_generate_command_size_error_points_at_multiple(self) -> None:
+        await self._register_worker()
+        event = FakeEvent("aiocqhttp", "10001", "/文生图 --size 1000x1000 少女")
+        replies = [item async for item in self.plugin.generate_image(event)]
+        self.assertTrue(replies)
+        self.assertIn("64 的倍数", replies[0].text)
+        self.assertEqual(len(self.plugin._queue._tasks), 0)
+
+    async def test_ai_tool_size_argument_is_enqueued(self) -> None:
+        self._configure_official_accounts(
+            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
+        )
+        self.plugin._ai_image_enabled = True
+        await self._register_worker()
+        event = FakeEvent(
+            "qq_official", "OPENID-SAME", "帮我画一张横版风景", platform_id="QQBot"
+        )
+
+        result = await self.plugin.comfy_bridge_generate_image(
+            event, prompt="landscape, mountains, lake at sunset", size="横图"
+        )
+        self.assertIn("已排队", result)
+        task = next(iter(self.plugin._queue._tasks.values()))
+        assert task.generation is not None
+        self.assertEqual((task.generation.width, task.generation.height), (1216, 832))
+
+    async def test_ai_tool_rejects_unknown_size(self) -> None:
+        self._configure_official_accounts(
+            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
+        )
+        self.plugin._ai_image_enabled = True
+        await self._register_worker()
+        event = FakeEvent(
+            "qq_official", "OPENID-SAME", "帮我画一只猫", platform_id="QQBot"
+        )
+
+        rejected = await self.plugin.comfy_bridge_generate_image(
+            event, prompt="a cat", size="超大图"
+        )
+        self.assertIn("未受理", rejected)
+        self.assertIn("未知尺寸", rejected)
+        self.assertEqual(len(self.plugin._queue._tasks), 0)
+
+    async def test_ai_tool_inherits_size_when_editing_base_task(self) -> None:
+        self._configure_official_accounts(
+            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
+        )
+        self.plugin._ai_image_enabled = True
+        await self._register_worker()
+        event = FakeEvent(
+            "qq_official", "OPENID-SAME", "帮我画一只竖版少女", platform_id="QQBot"
+        )
+        first = await self.plugin.comfy_bridge_generate_image(
+            event, prompt="1girl, white hair", size="竖图"
+        )
+        self.assertIn("已排队", first)
+        # 续画要求来源带实际种子，所以这里按工作器的完整流程完成一次。
+        base = next(iter(self.plugin._queue._tasks.values()))
+        claim = await self.plugin._queue.claim(
+            "worker-test",
+            0,
+            capabilities=[CAPABILITY_ANIME_PRESETS_V1, CAPABILITY_SIZES_V1],
+        )
+        assert claim is not None
+        path = self.tmp_path / f"sized-{base.task_id}.png"
+        path.write_bytes(PNG)
+        await self.plugin._queue.complete(
+            base.task_id,
+            claim.lease_id,
+            "worker-test",
+            path,
+            len(PNG),
+            "image/png",
+            rendered_seed=11,
+        )
+        await asyncio.gather(*list(self.plugin._delivery_tasks))
+
+        reply = await self.plugin.comfy_bridge_generate_image(
+            FakeEvent(
+                "qq_official", "OPENID-SAME", "把背景改成夜晚", platform_id="QQBot"
+            ),
+            prompt="1girl, white hair, night background",
+            base_task=base.task_id,
+        )
+        self.assertIn("已排队", reply)
+        revised = list(self.plugin._queue._tasks.values())[-1]
+        assert revised.generation is not None
+        self.assertEqual(
+            (revised.generation.width, revised.generation.height), (832, 1216)
+        )
+
+    async def test_status_detail_shows_base_size(self) -> None:
+        await self._register_worker()
+        event = FakeEvent("aiocqhttp", "10001", "/文生图 --size 832x1216 少女")
+        [item async for item in self.plugin.generate_image(event)]
+        detail = FakeEvent("aiocqhttp", "10001", "/生图状态 详情")
+        replies = [item async for item in self.plugin.image_status(detail)]
+        self.assertIn("出图尺寸：832×1216（基础尺寸）", replies[0].text)
+
     async def test_generate_records_requester_for_asset_history_claim(self) -> None:
         await self._register_worker()
         event = FakeEvent("aiocqhttp", "10001", sender_name="画画的人")
@@ -2383,12 +2518,18 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("仅负面写 /文生图 -模糊 或 /文生图 - 模糊", text)
                 self.assertIn("blue-haired 不会被拆开", text)
                 self.assertIn(
-                    "短例：/文生图 -v31 -fast-hands 少女 -模糊", text
+                    "短例：/文生图 -v31 -fast-hands -s 竖图 少女 -模糊", text
                 )
                 self.assertIn(
-                    "长例：/文生图 --model v3.1 --profile fast --no-system",
+                    "长例：/文生图 --model v3.1 --profile fast --size 1216x832 "
+                    "--no-system",
                     text,
                 )
+                # 尺寸预设与上限是配置相关，单独拼在参数说明后面。
+                self.assertIn("尺寸：--size 预设名 或 --size 832x1216", text)
+                self.assertIn("预设：方图 1024×1024", text)
+                self.assertIn("竖图 832×1216", text)
+                self.assertIn("总像素 ≤ 4194304", text)
                 self.assertNotIn("**", text)
 
     async def test_parameters_command_reuses_platform_and_whitelist(self) -> None:

@@ -38,8 +38,9 @@ REALVISXL_PROFILE = "fast"
 GENERATE_USAGE = (
     "默认 v4 + fast-hands + 系统质量词；参数必须写在正文前。\n"
     "用法：/文生图 [--model v4|v3.1|realvisxl] "
-    "[--profile fast|fast-hands|hd-hands] [--no-system] <提示词> [-负面词]\n"
-    "短开关：-v4 -v31 -realvisxl -fast -fast-hands -hd-hands -no-system"
+    "[--profile fast|fast-hands|hd-hands] [--size 预设名|832x1216] "
+    "[--no-system] <提示词> [-负面词]\n"
+    "短开关：-v4 -v31 -realvisxl -fast -fast-hands -hd-hands -s -no-system"
     "（可组合，必须写在正文前）；realvisxl 仅支持 fast。\n"
     "负面：正文后写「 -模糊」或「- 模糊」；只写「-模糊」表示仅负面。"
     "完整说明：/生图参数；指令索引：/生图用法"
@@ -52,16 +53,17 @@ GENERATE_PARAM_HELP = (
     "用法：/文生图 [参数] <提示词> [-负面词]\n"
     "所有参数写在提示词前面，可组合。\n"
     "长参数：--model v4|v3.1|realvisxl；"
-    "--profile fast|fast-hands|hd-hands；--no-system（关闭系统质量词）；--visible-text（保留画面文字）。\n"
+    "--profile fast|fast-hands|hd-hands；--size 预设名|832x1216；"
+    "--no-system（关闭系统质量词）；--visible-text（保留画面文字）。\n"
     "短开关：-v4 / -v31 / -realvisxl；"
-    "-fast / -fast-hands / -hd-hands；-no-system。\n"
+    "-fast / -fast-hands / -hd-hands；-s（尺寸）；-no-system。\n"
     "v4、v3.1 均支持 fast / fast-hands / hd-hands 三档；"
     "realvisxl 仅支持 fast。\n"
     "负面：正文后写 -模糊 或 - 模糊；"
     "仅负面写 /文生图 -模糊 或 /文生图 - 模糊。\n"
     "词内连字符保持：blue-haired 不会被拆开。\n"
-    "短例：/文生图 -v31 -fast-hands 少女 -模糊\n"
-    "长例：/文生图 --model v3.1 --profile fast --no-system "
+    "短例：/文生图 -v31 -fast-hands -s 竖图 少女 -模糊\n"
+    "长例：/文生图 --model v3.1 --profile fast --size 1216x832 --no-system "
     "blue-haired 少女 - 模糊,低质量"
 )
 
@@ -322,6 +324,203 @@ _LONG_VALUE_FLAGS = {
     "--profile": ("profile", GENERATION_PROFILES),
 }
 
+# ---------------------------------------------------------------- 出图尺寸
+# 底模的 latent 按 8 的倍数工作，但动漫/写实底模在 64 的倍数上效果最稳，也方便
+# 用户心算；所有预设都满足这一点。
+SIZE_STEP = 64
+DEFAULT_MIN_IMAGE_SIDE = 512
+DEFAULT_MAX_IMAGE_SIDE = 2048
+DEFAULT_MAX_IMAGE_PIXELS = 4_194_304  # 2048×2048
+
+
+@dataclass(frozen=True, slots=True)
+class SizePreset:
+    """一个可命名的出图尺寸。"""
+
+    name: str
+    width: int
+    height: int
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} {self.width}×{self.height}"
+
+
+# SDXL 系列常用的几档；管理员可以在 WebUI 用 image_size_presets 覆盖。
+DEFAULT_SIZE_PRESETS: tuple[SizePreset, ...] = (
+    SizePreset("方图", 1024, 1024, ("square", "1:1")),
+    SizePreset("竖图", 832, 1216, ("portrait", "2:3")),
+    SizePreset("横图", 1216, 832, ("landscape", "3:2")),
+    SizePreset("竖长", 768, 1344, ("tall", "9:16")),
+    SizePreset("横长", 1344, 768, ("wide", "16:9")),
+    SizePreset("小方图", 768, 768, ("small",)),
+)
+
+
+class SizeError(ValueError):
+    """尺寸取值不合法；``detail`` 只包含具体错处。"""
+
+    def __init__(self, detail: str) -> None:
+        self.detail = str(detail)
+        super().__init__(self.detail)
+
+
+@dataclass(frozen=True, slots=True)
+class SizeRequest:
+    """一条已校验的尺寸；``preset`` 为空表示用户写的是 ``宽x高``。"""
+
+    width: int
+    height: int
+    preset: str = ""
+
+    @property
+    def label(self) -> str:
+        text = f"{self.width}×{self.height}"
+        return f"{self.preset} {text}" if self.preset else f"自定义 {text}"
+
+    @property
+    def as_size_label(self) -> str:
+        return f"{self.width}×{self.height}"
+
+
+_SIZE_TOKEN_RE = re.compile(r"^(?P<w>\d{2,5})\s*[x×X*]\s*(?P<h>\d{2,5})$")
+
+
+@dataclass(frozen=True, slots=True)
+class SizePolicy:
+    """尺寸可选项与上限；由插件配置构造，也提供稳定的默认值。"""
+
+    presets: tuple[SizePreset, ...] = DEFAULT_SIZE_PRESETS
+    min_side: int = DEFAULT_MIN_IMAGE_SIDE
+    max_width: int = DEFAULT_MAX_IMAGE_SIDE
+    max_height: int = DEFAULT_MAX_IMAGE_SIDE
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
+
+    def find_preset(self, token: object) -> SizePreset | None:
+        text = str(token or "").strip().lower()
+        if not text:
+            return None
+        for preset in self.presets:
+            names = (preset.name, *preset.aliases)
+            if any(text == str(name).strip().lower() for name in names):
+                return preset
+        return None
+
+    def check(self, width: int, height: int) -> tuple[int, int]:
+        """校验宽高并归一（整数）；不合法时抛 :class:`SizeError`。"""
+
+        if (
+            not isinstance(width, int)
+            or not isinstance(height, int)
+            or isinstance(width, bool)
+            or isinstance(height, bool)
+            or width <= 0
+            or height <= 0
+        ):
+            raise SizeError("尺寸必须是正整数宽高，例如 832x1216")
+        if width % SIZE_STEP or height % SIZE_STEP:
+            raise SizeError(
+                f"尺寸必须是 {SIZE_STEP} 的倍数：{width}×{height}"
+                "（例如 832x1216、1024x1024）"
+            )
+        if min(width, height) < self.min_side:
+            raise SizeError(
+                f"尺寸太小：{width}×{height}；每条边至少 {self.min_side}"
+            )
+        if width > self.max_width or height > self.max_height:
+            raise SizeError(
+                f"尺寸太大：{width}×{height}；"
+                f"宽高上限 {self.max_width}×{self.max_height}"
+            )
+        if width * height > self.max_pixels:
+            raise SizeError(
+                f"尺寸太大：{width}×{height}（{width * height} 像素）；"
+                f"总像素上限 {self.max_pixels}"
+            )
+        return width, height
+
+    def resolve(self, raw: object) -> SizeRequest:
+        """把 ``预设名`` / ``832x1216`` 解析为已校验的 :class:`SizeRequest`。"""
+
+        text = str(raw or "").strip()
+        if not text:
+            raise SizeError("尺寸不能为空；写预设名或 832x1216")
+        preset = self.find_preset(text)
+        if preset is not None:
+            width, height = self.check(preset.width, preset.height)
+            return SizeRequest(width=width, height=height, preset=preset.name)
+        match = _SIZE_TOKEN_RE.match(text)
+        if not match:
+            names = "、".join(item.name for item in self.presets)
+            raise SizeError(
+                f"未知尺寸：{_short_user_text(text)}；"
+                f"可用预设 {names}，或写 832x1216"
+            )
+        width, height = self.check(int(match.group("w")), int(match.group("h")))
+        return SizeRequest(width=width, height=height)
+
+    def help_text(self) -> str:
+        """给 ``/生图参数`` 用的尺寸说明（预设 + 范围）。"""
+
+        presets = "；".join(item.label for item in self.presets)
+        return (
+            f"尺寸：--size 预设名 或 --size 832x1216（短写 -s）\n"
+            f"预设：{presets}\n"
+            f"范围：每条边 {self.min_side}..{max(self.max_width, self.max_height)}，"
+            f"且为 {SIZE_STEP} 的倍数；总像素 ≤ {self.max_pixels}。\n"
+            "尺寸是基础出图尺寸；hd-hands 档会在此基础上按比例放大做高清二采。"
+        )
+
+
+DEFAULT_SIZE_POLICY = SizePolicy()
+
+
+def parse_size_presets(
+    raw: object,
+) -> tuple[tuple[SizePreset, ...], tuple[str, ...]]:
+    """解析 WebUI 的 ``image_size_presets`` template_list。
+
+    返回 ``(预设列表, 诊断)``：留空时使用内置预设；单条缺少名称/宽高、重复名称
+    一律跳过并给出诊断（诊断不含用户数据）。
+    """
+
+    if raw is None or raw == "" or (
+        isinstance(raw, (list, tuple)) and len(raw) == 0
+    ):
+        return DEFAULT_SIZE_PRESETS, ()
+    if not isinstance(raw, (list, tuple)):
+        return DEFAULT_SIZE_PRESETS, ("尺寸预设不是列表，已使用内置预设",)
+
+    presets: list[SizePreset] = []
+    diagnostics: list[str] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            diagnostics.append(f"第 {index} 个尺寸预设格式不合法，已忽略")
+            continue
+        name = " ".join(str(item.get("name") or "").split())
+        try:
+            width = int(item.get("width"))
+            height = int(item.get("height"))
+        except (TypeError, ValueError):
+            diagnostics.append(f"第 {index} 个尺寸预设宽高不是整数，已忽略")
+            continue
+        if not name:
+            diagnostics.append(f"第 {index} 个尺寸预设缺少名称，已忽略")
+            continue
+        if width <= 0 or height <= 0:
+            diagnostics.append(f"第 {index} 个尺寸预设宽高必须为正，已忽略")
+            continue
+        if any(preset.name.lower() == name.lower() for preset in presets):
+            diagnostics.append(f"第 {index} 个尺寸预设名称重复，已忽略")
+            continue
+        presets.append(SizePreset(name=name[:16], width=width, height=height))
+    if not presets:
+        diagnostics.append("尺寸预设没有可用条目，已使用内置预设")
+        return DEFAULT_SIZE_PRESETS, tuple(diagnostics)
+    return tuple(presets), tuple(diagnostics)
+
+
 
 class GenerateCommandError(ValueError):
     """``/文生图`` 参数错误。
@@ -346,6 +545,7 @@ class GenerateCommand:
     profile: str
     system_prompt: bool
     visible_text: bool = False
+    size: "SizeRequest | None" = None
 
 
 def build_generate_error(detail: str) -> str:
@@ -378,13 +578,16 @@ def _split_negative(body: str) -> tuple[str, str]:
     return positive, negative
 
 
-def parse_generate_command(message_str: object) -> GenerateCommand | None:
+def parse_generate_command(
+    message_str: object,
+    size_policy: "SizePolicy | None" = None,
+) -> GenerateCommand | None:
     """解析 ``/文生图`` 或兼容别名 ``/生图``。
 
     不是生图指令时返回 ``None``；是生图指令但参数/取值不合法时抛出
     :class:`GenerateCommandError`，其文本是简短用法。只把**正文前**的精确短开关
     当作参数，正文里的单连字符按正负分隔或普通文本处理；双横线参数放错位置会
-    直接报用法，不会静默混进提示词。
+    直接报用法，不会静默混进提示词。``size_policy`` 为空时使用内置预设与默认上限。
     """
 
     if not isinstance(message_str, str):
@@ -393,6 +596,7 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
     if not match:
         return None
 
+    policy = size_policy or DEFAULT_SIZE_POLICY
     values: dict[str, object] = {
         "model": DEFAULT_GENERATION_MODEL,
         "profile": DEFAULT_GENERATION_PROFILE,
@@ -400,12 +604,29 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
     }
     seen: set[str] = set()
     body = match.group("rest").lstrip()
+    # 缺少取值判定：后面紧跟任何已知开关都算缺值，而不是把开关当成取值。
+    known_flags = (
+        set(_LONG_VALUE_FLAGS)
+        | set(_SHORT_FLAGS)
+        | {"--no-system", "--visible-text", "--size", "-s"}
+    )
 
     def set_value(key: str, value: object, token: str) -> None:
         if key in seen:
             raise _usage_error(f"参数重复：{_short_user_text(token)}")
         seen.add(key)
         values[key] = value
+
+    def take_size(token: str, remainder: str) -> str:
+        value, rest = _first_token(remainder)
+        if value is None or value in known_flags:
+            raise _usage_error(f"{token} 缺少取值")
+        try:
+            request = policy.resolve(value)
+        except SizeError as exc:
+            raise _usage_error(exc.detail) from exc
+        set_value("size", request, token)
+        return rest
 
     while body:
         if body.startswith("--"):
@@ -418,6 +639,9 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
             if token == "--no-system":
                 set_value("system_prompt", False, token)
                 body = remainder
+                continue
+            if token == "--size":
+                body = take_size(token, remainder)
                 continue
             if token in _LONG_VALUE_FLAGS:
                 key, allowed = _LONG_VALUE_FLAGS[token]
@@ -447,6 +671,9 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
             set_value(key, value, token)
             body = remainder
             continue
+        if token == "-s":
+            body = take_size(token, remainder)
+            continue
         # 不是精确已知短开关：正文开始（可能是「-模糊」这种仅负面写法）。
         break
 
@@ -471,6 +698,7 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
         profile=profile,
         system_prompt=bool(values["system_prompt"]),
         visible_text=bool(values.get("visible_text")),
+        size=values.get("size"),  # type: ignore[arg-type]
     )
 
 

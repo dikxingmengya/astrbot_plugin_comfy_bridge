@@ -175,11 +175,15 @@ from .comfy_bridge_queue import (
     WorkerOffline,
 )
 from .comfy_bridge_security import (
+    DEFAULT_SIZE_POLICY,
     GENERATE_PARAM_HELP,
     DownloadCommandError,
     GenerateCommand,
     GenerateCommandError,
     OfficialAccountConfig,
+    SizeError,
+    SizePolicy,
+    SizeRequest,
     build_generate_error,
     build_usage_hint,
     build_usage_index,
@@ -190,6 +194,7 @@ from .comfy_bridge_security import (
     parse_generate_command,
     parse_list_page_request,
     parse_official_accounts,
+    parse_size_presets,
     parse_usage_request,
     parse_whitelist,
     validate_token,
@@ -418,6 +423,54 @@ class ComfyBridgePlugin(Star):
         self._delivery_targets: dict[str, _DeliveryTarget] = {}
         self._delivery_senders: dict[str, str] = {}
         self._apply_review_config()
+        # 出图尺寸：预设 + 上限；命令层与 AI 工具共用同一套策略。
+        self._size_policy: SizePolicy = DEFAULT_SIZE_POLICY
+        self._apply_size_config()
+
+    def _apply_size_config(self) -> None:
+        """读取尺寸预设与上限；非法条目跳过并只记录原因，不阻断插件加载。"""
+
+        presets, diagnostics = parse_size_presets(
+            _cfg(self.config, "image_size_presets", [])
+        )
+        for diagnostic in diagnostics:
+            logger.warning("[comfy_bridge] %s", diagnostic)
+        min_side = _as_int(
+            _cfg(self.config, "min_image_side", 512), 512, 128, 4096
+        )
+        max_width = _as_int(
+            _cfg(self.config, "max_image_width", 2048), 2048, 128, 4096
+        )
+        max_height = _as_int(
+            _cfg(self.config, "max_image_height", 2048), 2048, 128, 4096
+        )
+        max_pixels = _as_int(
+            _cfg(self.config, "max_image_pixels", 4_194_304),
+            4_194_304,
+            65_536,
+            16_777_216,
+        )
+        if min_side > min(max_width, max_height):
+            logger.warning(
+                "[comfy_bridge] min_image_side=%s 大于宽高上限，已按上限计算",
+                min_side,
+            )
+            min_side = min(max_width, max_height)
+        self._size_policy = SizePolicy(
+            presets=presets,
+            min_side=min_side,
+            max_width=max_width,
+            max_height=max_height,
+            max_pixels=max_pixels,
+        )
+        logger.info(
+            "[comfy_bridge] 尺寸预设 %s 个，范围 %s..%s×%s，总像素上限 %s",
+            len(presets),
+            min_side,
+            max_width,
+            max_height,
+            max_pixels,
+        )
 
     def _apply_review_config(self) -> None:
         """读取审核开关/私聊收件人/独立桌面密钥；日志绝不包含密钥本身。"""
@@ -580,6 +633,7 @@ class ComfyBridgePlugin(Star):
         )
         self._apply_public_config()
         self._apply_acl_config()
+        self._apply_size_config()
         self._apply_review_config()
         self._ai_image_enabled = _as_bool(
             _cfg(self.config, "enable_ai_image_tool", False), False
@@ -815,7 +869,8 @@ class ComfyBridgePlugin(Star):
         """提交一条文生图任务；``/生图`` 是同一默认档位的兼容别名。
 
         用法：/文生图 [--model v4|v3.1|realvisxl]
-              [--profile fast|fast-hands|hd-hands] [--no-system] <提示词> [-负面词]
+              [--profile fast|fast-hands|hd-hands] [--size 预设名|832x1216]
+              [--no-system] [--visible-text] <提示词> [-负面词]
 
         默认 v4 + 快速+修手 + 系统质量词；所有参数必须在正文前。负面词用正文后的
         第一个单连字符分隔（``少女 -模糊``、``- 模糊``），写实模型只支持 fast。
@@ -826,7 +881,9 @@ class ComfyBridgePlugin(Star):
             return
 
         try:
-            parsed = parse_generate_command(event.get_message_str())
+            parsed = parse_generate_command(
+                event.get_message_str(), self._size_policy
+            )
         except GenerateCommandError as exc:
             if await self._handle_usage_error(event, exc.detail, "文生图"):
                 return
@@ -871,6 +928,7 @@ class ComfyBridgePlugin(Star):
                 profile=_PROFILE_WIRE[parsed.profile],
                 system_prompt=parsed.system_prompt,
                 owner_scope=self._owner_scope(event),
+                size=parsed.size,
                 model_label=_MODEL_LABELS.get(parsed.model, parsed.model),
                 profile_label=_PROFILE_LABELS.get(parsed.profile, parsed.profile),
             )
@@ -938,6 +996,7 @@ class ComfyBridgePlugin(Star):
         negative: str | None = None,
         model: str = "",
         profile: str = "",
+        size: str = "",
         visible_text: bool | None = None,
         base_task: str = "",
     ) -> str:
@@ -946,12 +1005,14 @@ class ComfyBridgePlugin(Star):
         动作、空间关系和排除项。动漫用英文标签，写实用英文摄影描述。图片异步投递。
         prompt / negative 必须是英文；插件会尝试自动翻译，翻译不可用时返回
         “提示词必须是英文标签”，此时请自己改写成英文后重新调用，不要原样重试。
+        尺寸可自行按画面主体选择：人物/立绘用竖图，横版风景用横图或横长，默认方图。
 
         Args:
             prompt(string): 最终正面提示词，必须是英文（动漫：逗号分隔标签；写实：简短英文描述）；可基于用户原话重写/补充，不要带 /文生图 前缀。
             negative(string): 可选英文负面词；续画省略时继承来源，传空字符串可清空。
             model(string): 可选 v4、v3.1 或 realvisxl，默认 v4；动漫优先 v4/v3.1，写实优先 realvisxl。
-            base_task(string): 续画时填来源工具返回的完整编号；提交修改后的完整正负词，自动沿用原模型、档位及种子。
+            size(string): 可选尺寸，写预设名（如 方图/竖图/横图/竖长/横长）或自定义 832x1216；留空用工作器默认；续画时留空会沿用来源尺寸。
+            base_task(string): 续画时填来源工具返回的完整编号；提交修改后的完整正负词，自动沿用原模型、档位、尺寸及种子。
             visible_text(boolean): 画面明确要求可读文字时传 true，例如招牌、题字。
             profile(string): 可选 fast、fast-hands 或 hd-hands，默认 fast-hands；realvisxl 只支持 fast。
         """
@@ -1037,6 +1098,19 @@ class ComfyBridgePlugin(Star):
                 f"最多 {self._max_prompt_chars} 字符。"
             )
 
+        # 尺寸：工具可显式指定（预设名或 宽x高）；续画留空时沿用来源尺寸。
+        size_request: SizeRequest | None = None
+        if str(size or "").strip():
+            try:
+                size_request = self._size_policy.resolve(size)
+            except SizeError as exc:
+                return f"未受理：{exc.detail}"
+        elif base_task and base.generation is not None and base.generation.has_size:
+            size_request = SizeRequest(
+                width=int(base.generation.width or 0),
+                height=int(base.generation.height or 0),
+            )
+
         # 在任何 await 之前同步占住本事件的 in-flight 标记。这样两个并发
         # 工具调用不可能都通过 guard；guard/set 之间没有 await。
         self._set_event_extra(event, AI_INFLIGHT_EXTRA_KEY, True)
@@ -1052,6 +1126,7 @@ class ComfyBridgePlugin(Star):
                 owner_scope=self._owner_scope(event),
                 prompt_source=prompt_source,
                 seed=seed,
+                size=size_request,
                 visible_text=bool(visible_text),
             )
         except InvalidTask:
@@ -1153,6 +1228,10 @@ class ComfyBridgePlugin(Star):
             ]
             if g:
                 lines.append(f"模型 / 档位：{g.model} / {g.profile}")
+                if g.has_size:
+                    lines.append(f"出图尺寸：{g.width}×{g.height}（基础尺寸）")
+                else:
+                    lines.append("出图尺寸：工作器默认")
                 lines.append("内置质量词：" + ("开启" if g.system_prompt else "关闭"))
                 if g.visible_text:
                     lines.append("文字要求：保留画面文字")
@@ -1641,16 +1720,19 @@ class ComfyBridgePlugin(Star):
 
     @filter.command("生图参数", alias={"文生图参数"})
     async def image_parameters(self, event: AstrMessageEvent):
-        """查看文生图参数：默认档位、英文长参数/短开关与正负词写法。
+        """查看文生图参数：默认档位、英文长参数/短开关、尺寸预设与正负词写法。
 
         指令主词固定 ``/生图参数``（别名 ``/文生图参数``）；只复用平台与
         白名单，不要求生图服务已启动，也不触发任何菜单渲染或额外发送。
+        尺寸预设/上限来自插件配置，所以这里动态拼在当前可用值之后。
         """
         denied = self._access_denied(event)
         if denied:
             yield event.plain_result(denied)
             return
-        yield event.plain_result(GENERATE_PARAM_HELP)
+        yield event.plain_result(
+            f"{GENERATE_PARAM_HELP}\n{self._size_policy.help_text()}"
+        )
 
     @filter.command("生图用法", alias={"文生图用法"})
     async def image_usage(self, event: AstrMessageEvent):
@@ -2621,6 +2703,7 @@ class ComfyBridgePlugin(Star):
         prompt_source: str = "Agent 整理",
         visible_text: bool = False,
         seed: int | None = None,
+        size: SizeRequest | None = None,
     ):
         """只做入队；AI 工具需要在它返回后、任何 ACK await 前提交去重。"""
 
@@ -2640,6 +2723,8 @@ class ComfyBridgePlugin(Star):
                 system_prompt=system_prompt,
                 visible_text=visible_text,
                 seed=seed,
+                width=size.width if size is not None else None,
+                height=size.height if size is not None else None,
             ),
             requester_name=_event_sender_name(event),
             require_online_worker=not self._allow_offline_queue,
@@ -2845,6 +2930,7 @@ class ComfyBridgePlugin(Star):
         owner_scope: str,
         prompt_source: str = "Agent 整理",
         visible_text: bool = False,
+        size: SizeRequest | None = None,
         model_label: str = "",
         profile_label: str = "",
     ) -> _Submission:
@@ -2860,6 +2946,7 @@ class ComfyBridgePlugin(Star):
             system_prompt=system_prompt,
             owner_scope=owner_scope,
             prompt_source=prompt_source,
+            size=size,
         )
         return await self._ack_and_schedule(
             event,

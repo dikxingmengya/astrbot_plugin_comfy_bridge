@@ -1,6 +1,6 @@
 # Comfy Bridge 生图插件
 
-当前版本：`v0.4.16`。
+当前版本：`v0.4.17`。
 
 在 AstrBot 进程内启动一个独立的 aiohttp TLS 服务，把 QQ 的 `/文生图` 请求交给
 本机 Windows 桌面工作器（[`comfy-bridge-desktop`](https://github.com/dikxingmengya/comfy-bridge-desktop)）。
@@ -457,6 +457,7 @@ token 相同而放行，也不在通用 bearer 白名单内：
 | :-- | :-- | :-- |
 | `--model` | `v4` / `v3.1` / `realvisxl` | 模型；默认 `v4`。`realvisxl` 是写实模型。 |
 | `--profile` | `fast` / `fast-hands` / `hd-hands` | 档位；默认 `fast-hands`。 |
+| `--size` | 预设名，或 `832x1216` | 出图尺寸；默认沿用工作器设置。见下节。 |
 | `--no-system` | 无值 | 关闭系统质量词（bool 传给工作器，由工作器决定不叠加）。 |
 
 短开关可组合（每个都必须写在正文前）：
@@ -465,6 +466,7 @@ token 相同而放行，也不在通用 bearer 白名单内：
 | :-- | :-- |
 | `-v4` / `-v31` / `-realvisxl` | `--model v4` / `v3.1` / `realvisxl` |
 | `-fast` / `-fast-hands` / `-hd-hands` | 对应 `--profile` |
+| `-s` | `--size`（后面跟预设名或 `832x1216`） |
 | `-no-system` | `--no-system` |
 
 - `--model` / `--profile` / `--no-system`、短开关及取值只接受英文；不支持
@@ -479,6 +481,34 @@ token 相同而放行，也不在通用 bearer 白名单内：
   会直接报用法。
 - 示例：`/文生图 --model v3.1 --profile hd-hands --no-system 少女 -模糊`
 - 示例：`/生图 -realvisxl -fast 写实少女`
+
+### 出图尺寸（v0.4.17）
+
+`--size`（短写 `-s`）控制**基础出图尺寸**，两种写法都行：预设名，或 `宽x高`
+（`x` / `X` / `×` / `*` 都认）。
+
+| 内置预设 | 尺寸 | 英文别名 |
+| :-- | :-- | :-- |
+| 方图 | 1024×1024 | `square`、`1:1` |
+| 竖图 | 832×1216 | `portrait`、`2:3` |
+| 横图 | 1216×832 | `landscape`、`3:2` |
+| 竖长 | 768×1344 | `tall`、`9:16` |
+| 横长 | 1344×768 | `wide`、`16:9` |
+| 小方图 | 768×768 | `small` |
+
+- 默认不传 `--size`：沿用桌面端自己配置的尺寸，行为与旧版一致。
+- 自定义尺寸必须是 **64 的倍数**，每条边 ≥ `min_image_side`（默认 512）、≤
+  `max_image_width` / `max_image_height`（默认 2048），且总像素 ≤
+  `max_image_pixels`（默认 4194304，即 2048×2048）。不满足只会回复具体错处
+  （哪个边不对、超了哪个上限），不会入队。
+- 尺寸是**基础**尺寸：`fast` / `fast-hands` 的最终图就是它；`hd-hands` 会在
+  这个基础上按比例放大做高清二采。
+- 预设与上限都在 WebUI 里可改（`image_size_presets` / `max_image_*` /
+  `min_image_side`），`/生图参数` 显示的就是当前生效值。
+- 优先发放：带尺寸的任务只会派给声明 `sizes_v1` 的新桌面端（0.2.4+）；旧工作器
+  领不到，队列 FIFO 不会被打乱。
+- 示例：`/文生图 --size 竖图 少女坐在窗边`
+- 示例：`/生图 -s 1344x768 -fast 横版风景，雪山与湖泊`
 
 ### 正负词分隔
 
@@ -751,6 +781,8 @@ bot.example.com {
 - 未知能力值会被忽略；`capabilities` 不是字符串数组、含空值/控制字符或超过
   16 项时返回 400。
 - 传统任务的 claim 响应与旧版完全一致，不会多出 `generation` 字段。
+- `generation.width` / `height`（可选）只在工作器声明 `sizes_v1` 时出现；
+  带尺寸的任务不会派给未声明的客户端，同样保留 FIFO。
 
 结构化 claim 顶层 `prompt` 仍是**正面**文本；新增的 `generation` 只描述档位和
 负面词，不包含任何系统质量词：
@@ -767,6 +799,22 @@ bot.example.com {
     "profile": "hd_hands",
     "negative": "模糊, 低质量",
     "system_prompt": false
+  }
+}
+```
+
+声明 `sizes_v1` 时，`generation` 还可能在有指定尺寸时带上宽高（基础尺寸，
+`width`/`height` 成对出现且为 8 的倍数；是否接受由工作器按自己的上限决定）：
+
+```json
+{
+  "generation": {
+    "model": "animagine_v4",
+    "profile": "fast_hands",
+    "negative": "",
+    "system_prompt": true,
+    "width": 832,
+    "height": 1216
   }
 }
 ```

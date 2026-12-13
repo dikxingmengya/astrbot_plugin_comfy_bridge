@@ -86,10 +86,17 @@ GENERATION_PROFILES = frozenset(
         GENERATION_PROFILE_HD_HANDS,
     }
 )
-# POST /v1/worker/claim 的能力名：声明自己认识 generation 结构。
+# 声明自己认识 generation 结构。
 CAPABILITY_ANIME_PRESETS_V1 = "anime_presets_v1"
 # 声明后，claim 响应可附带本任务的 requester，供资产库记录生成人。
 CAPABILITY_ASSET_HISTORY_V1 = "asset_history_v1"
+# 声明后，claim 响应里的 generation 才可能带 width/height（自定义尺寸）。
+CAPABILITY_SIZES_V1 = "sizes_v1"
+
+# 协议级尺寸边界：命令层按配置做更严的限制，这里只拦住明显越界/非法的值。
+MIN_IMAGE_SIDE = 128
+MAX_IMAGE_SIDE = 4096
+MIN_IMAGE_STEP = 8
 
 # requester 是可选展示字段：id 与名称都必须有硬上限，避免平台昵称把响应撑大。
 MAX_REQUESTER_ID_CHARS = 128
@@ -121,11 +128,24 @@ class Generation:
 
     visible_text: bool = False
     seed: int | None = None
+    # 出图尺寸（基础 latent 宽高）。None = 沿用工作器自己的默认尺寸，旧客户端
+    # 不声明 sizes_v1 时也不会收到带尺寸的任务。
+    width: int | None = None
+    height: int | None = None
+
+    @property
+    def has_size(self) -> bool:
+        return self.width is not None and self.height is not None
 
     def as_dict(self) -> dict[str, object]:
         return {
             **({"visible_text": True} if self.visible_text else {}),
             **({"seed": self.seed} if self.seed is not None else {}),
+            **(
+                {"width": self.width, "height": self.height}
+                if self.has_size
+                else {}
+            ),
             "model": self.model,
             "profile": self.profile,
             "negative": self.negative,
@@ -368,10 +388,28 @@ def parse_generation(raw: object) -> Generation:
     system_prompt = raw.get("system_prompt", True)
     visible_text = raw.get("visible_text", False)
     seed = raw.get("seed")
+    width = raw.get("width")
+    height = raw.get("height")
     if type(visible_text) is not bool:
         raise InvalidTask("generation.visible_text must be a boolean")
     if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xffffffff):
         raise InvalidTask("generation.seed must be uint32")
+    # 尺寸必须成对出现；这里只做协议级防御（正整数、1024..4096 量级的硬边界），
+    # 具体上限/倍数策略由插件命令层按配置裁决。
+    if (width is None) != (height is None):
+        raise InvalidTask("generation.width and height must be provided together")
+    for label, value in (("width", width), ("height", height)):
+        if value is None:
+            continue
+        if type(value) is not int or not MIN_IMAGE_SIDE <= value <= MAX_IMAGE_SIDE:
+            raise InvalidTask(
+                f"generation.{label} must be an integer in "
+                f"{MIN_IMAGE_SIDE}..{MAX_IMAGE_SIDE}"
+            )
+        if value % MIN_IMAGE_STEP:
+            raise InvalidTask(
+                f"generation.{label} must be a multiple of {MIN_IMAGE_STEP}"
+            )
 
     if not isinstance(model, str) or model not in GENERATION_MODELS:
         raise InvalidTask("generation.model is not supported")
@@ -390,6 +428,8 @@ def parse_generation(raw: object) -> Generation:
         visible_text=visible_text,
         seed=seed,
         system_prompt=system_prompt,
+        width=width,
+        height=height,
     )
 
 
@@ -401,6 +441,8 @@ class Task:
     created_at: float
     created_wall: float
     expires_at: float
+    # 单调入队序号，仅用于同一时间戳下的稳定排序（FIFO / 列表 / 完成顺序）。
+    sequence: int = 0
     status: str = QUEUED
     attempts: int = 0
     lease_id: str | None = None
@@ -902,6 +944,9 @@ class BridgeTaskQueue:
                 created_at=now,
                 created_wall=self._wall_clock(),
                 expires_at=now + self.task_timeout_seconds,
+                # Windows 的 wall clock 只有约 15ms 精度，连续入队/完成的任务会
+                # 撞同一时间戳；用单调序号做最终 tie-break，保证 FIFO 与列表顺序稳定。
+                sequence=self._counter,
                 generation=parsed_generation,
                 prompt_source=prompt_source,
                 requester=build_requester(user_id, requester_name),
@@ -948,6 +993,7 @@ class BridgeTaskQueue:
         supports_structured = internal or CAPABILITY_ANIME_PRESETS_V1 in caps
         supports_asset_history = CAPABILITY_ASSET_HISTORY_V1 in caps
         supports_options = internal or "prompt_options_v1" in caps
+        supports_sizes = internal or CAPABILITY_SIZES_V1 in caps
         deadline = self._clock() + max(0.0, min(float(wait_seconds), 25.0))
 
         async with self._condition:
@@ -977,7 +1023,7 @@ class BridgeTaskQueue:
                             for task in self._tasks.values()
                             if task.status == QUEUED
                         ),
-                        key=lambda item: item.created_at,
+                        key=lambda item: (item.created_at, item.sequence),
                     )
                     if available:
                         task = available[0]
@@ -987,6 +1033,10 @@ class BridgeTaskQueue:
                             return None
                         g = task.generation
                         if g and (g.seed is not None or g.visible_text) and not supports_options:
+                            return None
+                        if g and g.has_size and not supports_sizes:
+                            # 队首任务指定了尺寸：不会应用尺寸的客户端不能领，
+                            # 也不跳过它去领后面的任务（FIFO 不变）。
                             return None
                         task.attempts += 1
                         task.status = RUNNING
@@ -1927,7 +1977,7 @@ class BridgeTaskQueue:
                     for task in self._tasks.values()
                     if task.status == RUNNING
                 ),
-                key=lambda item: item.created_at,
+                key=lambda item: (item.created_at, item.sequence),
             )
             queued = sorted(
                 (
@@ -1935,7 +1985,7 @@ class BridgeTaskQueue:
                     for task in self._tasks.values()
                     if task.status == QUEUED
                 ),
-                key=lambda item: item.created_at,
+                key=lambda item: (item.created_at, item.sequence),
             )
             ranks = {
                 task.task_id: index
@@ -1968,6 +2018,7 @@ class BridgeTaskQueue:
                 key=lambda item: (
                     item.completed_wall or item.created_wall,
                     item.created_wall,
+                    item.sequence,
                 ),
                 reverse=True,
             )

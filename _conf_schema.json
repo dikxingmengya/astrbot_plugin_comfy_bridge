@@ -182,6 +182,63 @@
     "default": false,
     "hint": "默认由 Agent 根据上下文判断。开启后另行检查当前消息是否匹配直接生图句式。"
   },
+  "image_size_presets": {
+    "description": "出图尺寸预设（留空使用内置预设）",
+    "type": "template_list",
+    "default": [],
+    "templates": {
+      "size_preset": {
+        "name": "尺寸预设",
+        "display_item": "name",
+        "hide_hint_in_list": true,
+        "items": {
+          "name": {
+            "description": "预设名（指令里写 --size 这个名字）",
+            "type": "string",
+            "default": "",
+            "hint": "例如 方图、竖图；也可写英文别名。名称重复的条目会被忽略。"
+          },
+          "width": {
+            "description": "宽（像素）",
+            "type": "int",
+            "default": 1024,
+            "hint": "需为 64 的倍数，且在最大宽高与最小边范围内。"
+          },
+          "height": {
+            "description": "高（像素）",
+            "type": "int",
+            "default": 1024,
+            "hint": "需为 64 的倍数，且在最大宽高与最小边范围内。"
+          }
+        }
+      }
+    },
+    "hint": "内置预设：方图 1024×1024、竖图 832×1216、横图 1216×832、竖长 768×1344、横长 1344×768、小方图 768×768（均可用英文别名 square/portrait/landscape/tall/wide/small）。加了条目就只用这里的预设；超出上限的预设会在使用时被拒绝。"
+  },
+  "max_image_width": {
+    "description": "出图最大宽度（像素）",
+    "type": "int",
+    "default": 2048,
+    "hint": "自定义尺寸与预设都不能超过它；基础尺寸，hd-hands 会在此基础上按比例放大做高清二采。"
+  },
+  "max_image_height": {
+    "description": "出图最大高度（像素）",
+    "type": "int",
+    "default": 2048,
+    "hint": "同上。"
+  },
+  "max_image_pixels": {
+    "description": "出图最大总像素（宽×高）",
+    "type": "int",
+    "default": 4194304,
+    "hint": "防止大宽高组合把工作器显存撑爆；默认 2048×2048。"
+  },
+  "min_image_side": {
+    "description": "出图最小边长（像素）",
+    "type": "int",
+    "default": 512,
+    "hint": "宽高都必须不小于它；尺寸还必须为 64 的倍数。"
+  },
   "enable_ai_image_tool": {
     "description": "启用 AI 生图工具（LLM 工具 + Skill）",
     "type": "bool",

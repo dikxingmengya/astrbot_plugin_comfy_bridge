@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from astrbot_plugin_comfy_bridge.comfy_bridge_queue import (  # noqa: E402
     CAPABILITY_ANIME_PRESETS_V1,
     CAPABILITY_ASSET_HISTORY_V1,
+    CAPABILITY_SIZES_V1,
     GENERATION_MODEL_ANIMAGINE_V4,
     GENERATION_MODEL_ANIMAGINE_V31,
     GENERATION_MODEL_REALVISXL,
@@ -1018,6 +1019,94 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         assert claim is not None
         self.assertEqual(claim.task_id, submitted.task_id)
         self.assertIsNone(claim.generation)
+
+    async def test_generation_carries_optional_size_only_when_set(self) -> None:
+        structured = Generation(
+            model=GENERATION_MODEL_ANIMAGINE_V4,
+            profile=GENERATION_PROFILE_FAST_HANDS,
+            negative="",
+            width=832,
+            height=1216,
+        )
+        payload = structured.as_dict()
+        self.assertEqual((payload["width"], payload["height"]), (832, 1216))
+        self.assertTrue(structured.has_size)
+
+        default = Generation(
+            model=GENERATION_MODEL_ANIMAGINE_V4,
+            profile=GENERATION_PROFILE_FAST_HANDS,
+        )
+        self.assertFalse(default.has_size)
+        self.assertNotIn("width", default.as_dict())
+        self.assertNotIn("height", default.as_dict())
+
+    async def test_parse_generation_validates_size_pair_and_bounds(self) -> None:
+        base = {
+            "model": GENERATION_MODEL_ANIMAGINE_V4,
+            "profile": GENERATION_PROFILE_FAST_HANDS,
+        }
+        parsed = parse_generation({**base, "width": 1024, "height": 768})
+        self.assertEqual((parsed.width, parsed.height), (1024, 768))
+
+        for bad, reason in (
+            ({"width": 1024}, "together"),
+            ({"height": 1024}, "together"),
+            # 协议层只要求 8 的倍数；64 的倍数限制属于命令层策略。
+            ({"width": 1004, "height": 1004}, "multiple"),
+            ({"width": 64, "height": 1024}, "in 128..4096"),
+            ({"width": 8192, "height": 1024}, "in 128..4096"),
+            ({"width": "1024", "height": 1024}, "in 128..4096"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidTask) as ctx:
+                    parse_generation({**base, **bad})
+                self.assertIn(reason, str(ctx.exception))
+
+    async def test_sized_task_requires_sizes_capability_and_keeps_fifo(self) -> None:
+        sized = await self.queue.enqueue(
+            "10001",
+            "sized",
+            Generation(
+                model=GENERATION_MODEL_ANIMAGINE_V4,
+                profile=GENERATION_PROFILE_FAST_HANDS,
+                width=832,
+                height=1216,
+            ),
+        )
+        plain = await self.queue.enqueue("10002", "plain")
+
+        # 不声明 sizes_v1 的客户端领不到带尺寸的任务，也不能跳过它。
+        self.assertIsNone(
+            await self.queue.claim(
+                "old-worker", 0, capabilities=[CAPABILITY_ANIME_PRESETS_V1]
+            )
+        )
+        self.assertEqual(self.queue._tasks[sized.task_id].status, "queued")
+
+        capable = await self.queue.claim(
+            "new-worker",
+            0,
+            capabilities=[CAPABILITY_ANIME_PRESETS_V1, CAPABILITY_SIZES_V1],
+        )
+        assert capable is not None
+        self.assertEqual(capable.task_id, sized.task_id)
+        assert capable.generation is not None
+        self.assertEqual((capable.generation.width, capable.generation.height), (832, 1216))
+
+        path = self._png("sized.png")
+        await self.queue.complete(
+            capable.task_id,
+            capable.lease_id,
+            "new-worker",
+            path,
+            path.stat().st_size,
+            "image/png",
+        )
+        legacy = await self.queue.claim(
+            "old-worker", 0, capabilities=[CAPABILITY_ANIME_PRESETS_V1]
+        )
+        assert legacy is not None
+        self.assertEqual(legacy.task_id, plain.task_id)
 
     async def test_requester_only_for_asset_history_capability(self) -> None:
         submitted = await self.queue.enqueue(

@@ -142,7 +142,13 @@ desc: >
   是英文标签」让 Agent 用英文重试，不再把中文塞给只认英文的动漫/写实底模（否则
   画出的图与描述无关）；英文提示词原样提交，来源标记为「原文/已整理」并可在
   /生图状态 详情 里核对。Skill 与工具说明同步强调英文要求；手动 /文生图 行为不变。
-version: v0.4.16
+  v0.4.17 新增出图尺寸：/文生图 --size 预设名|832x1216（短写 -s）与 AI 工具
+  size 参数；内置 方图/竖图/横图/竖长/横长/小方图 六档（含英文别名），管理员可用
+  image_size_presets 覆盖并限制 min_image_side / max_image_width / max_image_height /
+  max_image_pixels（默认 512..2048、64 的倍数、总像素 4194304）；claim 协议新增
+  generation.width/height 与 sizes_v1 能力门禁，带尺寸的任务不会派给旧工作器，
+  FIFO 不变；续画未指定尺寸时沿用来源尺寸，/生图状态 详情 显示基础尺寸。
+version: v0.4.17
 author: Drest
 repo: https://github.com/dikxingmengya/astrbot_plugin_comfy_bridge
 short_desc: QQ 文生图桥：群/多账号独立白名单、人工/桌面审核、状态网页、QQ 素材完成卡片、AI 生图、原图下载与本机 ComfyUI

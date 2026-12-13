@@ -7,11 +7,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from astrbot_plugin_comfy_bridge.comfy_bridge_security import (  # noqa: E402
+    DEFAULT_SIZE_POLICY,
+    DEFAULT_SIZE_PRESETS,
     GENERATE_PARAM_HELP,
     GENERATE_USAGE,
     MAX_CAPABILITIES,
+    SIZE_STEP,
     USAGE_COMMAND,
     GenerateCommandError,
+    SizeError,
+    SizePolicy,
     bearer_token_matches,
     build_generate_error,
     build_usage_hint,
@@ -30,6 +35,7 @@ from astrbot_plugin_comfy_bridge.comfy_bridge_security import (  # noqa: E402
     parse_list_page,
     parse_list_page_request,
     parse_official_accounts,
+    parse_size_presets,
     parse_usage_request,
     parse_whitelist,
     validate_token,
@@ -204,6 +210,110 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(detect_image_mime(b"\xff\xd8\xff\xe0rest"), "image/jpeg")
         self.assertIsNone(detect_image_mime(b"GIF89a"))
         self.assertIsNone(detect_image_mime(b"<html>"))
+
+
+class SizePolicyTests(unittest.TestCase):
+    """尺寸预设与自定义：分辨率、倍数、上限都要在这里挡住。"""
+
+    def test_default_presets_resolve_to_their_pixels(self) -> None:
+        policy = DEFAULT_SIZE_POLICY
+        self.assertEqual(policy.resolve("方图").as_size_label, "1024×1024")
+        self.assertEqual(policy.resolve("竖图").as_size_label, "832×1216")
+        self.assertEqual(policy.resolve("portrait").as_size_label, "832×1216")
+        self.assertEqual(policy.resolve("SQUARE").as_size_label, "1024×1024")
+        self.assertEqual(policy.resolve(" 横图 ").preset, "横图")
+
+    def test_custom_size_accepts_all_separators(self) -> None:
+        policy = DEFAULT_SIZE_POLICY
+        for raw in ("832x1216", "832X1216", "832×1216", "832*1216"):
+            with self.subTest(raw=raw):
+                request = policy.resolve(raw)
+                self.assertEqual((request.width, request.height), (832, 1216))
+                # 自定义尺寸没有预设名，label 用「自定义」前缀。
+                self.assertTrue(request.label.startswith("自定义"))
+
+    def test_every_default_preset_is_legal_and_labelled(self) -> None:
+        for preset in DEFAULT_SIZE_PRESETS:
+            with self.subTest(preset=preset.name):
+                request = DEFAULT_SIZE_POLICY.resolve(preset.name)
+                self.assertEqual(request.preset, preset.name)
+                self.assertIn(str(preset.width), preset.label)
+                self.assertEqual(preset.width % SIZE_STEP, 0)
+                self.assertEqual(preset.height % SIZE_STEP, 0)
+
+    def test_rejects_bad_multiples_small_and_oversized(self) -> None:
+        policy = DEFAULT_SIZE_POLICY
+        cases = {
+            "1000x1000": "64 的倍数",
+            "320x320": "太小",  # 320 是 64 的倍数，但低于最小边
+            "256x256": "太小",  # 256 也是 64 的倍数，但同样太小
+            "4096x4096": "太大",
+            "2048x2048": "",  # 正好等于默认上限，合法
+            "1024x2048": "",  # 2048*1024 = 2097152 ≤ 4194304
+            "2048x1024": "",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                if expected:
+                    with self.assertRaises(SizeError) as ctx:
+                        policy.resolve(raw)
+                    self.assertIn(expected, ctx.exception.detail)
+                else:
+                    self.assertEqual(
+                        policy.resolve(raw).as_size_label,
+                        raw.replace("x", "×"),
+                    )
+
+    def test_pixel_cap_rejects_tall_wide_combination(self) -> None:
+        policy = SizePolicy(max_pixels=1024 * 1024)
+        with self.assertRaises(SizeError) as ctx:
+            policy.resolve("1152x1152")
+        self.assertIn("总像素上限", ctx.exception.detail)
+        self.assertEqual(policy.resolve("1024x1024").width, 1024)
+
+    def test_unknown_token_lists_preset_names(self) -> None:
+        with self.assertRaises(SizeError) as ctx:
+            DEFAULT_SIZE_POLICY.resolve("超大图")
+        detail = ctx.exception.detail
+        self.assertIn("未知尺寸", detail)
+        self.assertIn("方图", detail)
+        self.assertIn("832x1216", detail)
+        with self.assertRaises(SizeError):
+            DEFAULT_SIZE_POLICY.resolve("")
+
+    def test_help_text_lists_presets_and_limits(self) -> None:
+        text = DEFAULT_SIZE_POLICY.help_text()
+        self.assertIn("--size 预设名 或 --size 832x1216", text)
+        self.assertIn("方图 1024×1024", text)
+        self.assertIn("小方图 768×768", text)
+        self.assertIn("512..2048", text)
+        self.assertIn("4194304", text)
+
+    def test_custom_presets_and_limits_from_config(self) -> None:
+        presets, diagnostics = parse_size_presets(
+            [
+                {"name": "海报", "width": 768, "height": 1024},
+                {"name": "海报", "width": 512, "height": 512},
+                {"name": "", "width": 512, "height": 512},
+                {"name": "坏宽高", "width": "abc", "height": 512},
+                {"name": "负数", "width": -64, "height": 512},
+            ]
+        )
+        self.assertEqual([preset.name for preset in presets], ["海报"])
+        self.assertTrue(diagnostics)
+        policy = SizePolicy(presets=presets, max_width=1024)
+        self.assertEqual(policy.resolve("海报").as_size_label, "768×1024")
+        # 默认预设已被覆盖：不再认识「竖图」。
+        with self.assertRaises(SizeError):
+            policy.resolve("竖图")
+
+    def test_blank_presets_fall_back_to_builtin(self) -> None:
+        presets, diagnostics = parse_size_presets([])
+        self.assertEqual(presets, DEFAULT_SIZE_PRESETS)
+        self.assertEqual(diagnostics, ())
+        presets, diagnostics = parse_size_presets("not-a-list")
+        self.assertEqual(presets, DEFAULT_SIZE_PRESETS)
+        self.assertTrue(diagnostics)
 
 
 class GenerateCommandParserTests(unittest.TestCase):
@@ -435,6 +545,66 @@ class GenerateCommandParserTests(unittest.TestCase):
         self.assertEqual(extract_prompt("/文生图 --unknown 猫"), "")
 
 
+class GenerateCommandSizeTests(unittest.TestCase):
+    """``--size`` / ``-s`` 的指令层行为：解析、覆盖、错误与缺值。"""
+
+    def parse(self, text: str, policy: SizePolicy | None = None):
+        parsed = parse_generate_command(text, policy)
+        self.assertIsNotNone(parsed, text)
+        assert parsed is not None
+        return parsed
+
+    def assert_usage_error(
+        self, text: str, detail: str, policy: SizePolicy | None = None
+    ) -> None:
+        with self.assertRaises(GenerateCommandError) as ctx:
+            parse_generate_command(text, policy)
+        self.assertIn(detail, ctx.exception.detail)
+
+    def test_long_and_short_size_forms(self) -> None:
+        for text in (
+            "/文生图 --size 竖图 少女",
+            "/文生图 -s 竖图 少女",
+            "/文生图 --size 竖图 -v31 少女",
+        ):
+            with self.subTest(text=text):
+                parsed = self.parse(text)
+                self.assertEqual(parsed.prompt, "少女")
+                assert parsed.size is not None
+                self.assertEqual((parsed.size.width, parsed.size.height), (832, 1216))
+                self.assertEqual(parsed.size.preset, "竖图")
+
+    def test_custom_pixels_and_no_size_default(self) -> None:
+        parsed = self.parse("/文生图 --size 1024x768 少女")
+        assert parsed.size is not None
+        self.assertEqual(parsed.size.as_size_label, "1024×768")
+        self.assertEqual(parsed.size.preset, "")
+        self.assertIsNone(self.parse("/文生图 少女").size)
+
+    def test_policy_override_rejects_legacy_preset(self) -> None:
+        presets, _ = parse_size_presets([{"name": "海报", "width": 768, "height": 1024}])
+        policy = SizePolicy(presets=presets)
+        self.assertEqual(
+            self.parse("/文生图 --size 海报 少女", policy).size.as_size_label,
+            "768×1024",
+        )
+        self.assert_usage_error("/文生图 --size 竖图 少女", "未知尺寸", policy)
+
+    def test_size_errors_point_at_the_problem(self) -> None:
+        self.assert_usage_error("/文生图 --size 1000x1000 少女", "64 的倍数")
+        self.assert_usage_error("/文生图 --size 100x100 少女", "64 的倍数")
+        self.assert_usage_error("/文生图 --size 4096x4096 少女", "太大")
+        self.assert_usage_error("/文生图 --size 未知 少女", "未知尺寸")
+        self.assert_usage_error("/文生图 --size 少女", "未知尺寸")
+        self.assert_usage_error("/文生图 --size", "缺少取值")
+        self.assert_usage_error("/文生图 -s", "缺少取值")
+        self.assert_usage_error("/文生图 --size -s 少女", "缺少取值")
+
+    def test_size_flags_must_precede_prompt_and_not_repeat(self) -> None:
+        self.assert_usage_error("/文生图 少女 --size 竖图", "双横线参数必须写在正文前")
+        self.assert_usage_error("/文生图 --size 竖图 --size 横图 少女", "参数重复")
+
+
 class ParameterHelpTests(unittest.TestCase):
     def test_help_documents_defaults_flags_tiers_and_negative_forms(self) -> None:
         text = GENERATE_PARAM_HELP
@@ -465,9 +635,9 @@ class ParameterHelpTests(unittest.TestCase):
         self.assertIn("blue-haired 不会被拆开", text)
 
         # 至少一条短例 + 一条长例，且示例都把参数放在提示词前面。
-        self.assertIn("短例：/文生图 -v31 -fast-hands 少女 -模糊", text)
+        self.assertIn("短例：/文生图 -v31 -fast-hands -s 竖图 少女 -模糊", text)
         self.assertIn(
-            "长例：/文生图 --model v3.1 --profile fast --no-system "
+            "长例：/文生图 --model v3.1 --profile fast --size 1216x832 --no-system "
             "blue-haired 少女 - 模糊,低质量",
             text,
         )
