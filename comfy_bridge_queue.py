@@ -119,8 +119,13 @@ class Generation:
     negative: str = ""
     system_prompt: bool = True
 
+    visible_text: bool = False
+    seed: int | None = None
+
     def as_dict(self) -> dict[str, object]:
         return {
+            **({"visible_text": True} if self.visible_text else {}),
+            **({"seed": self.seed} if self.seed is not None else {}),
             "model": self.model,
             "profile": self.profile,
             "negative": self.negative,
@@ -354,17 +359,19 @@ def parse_generation(raw: object) -> Generation:
     """
 
     if isinstance(raw, Generation):
-        model = raw.model
-        profile = raw.profile
-        negative = raw.negative
-        system_prompt = raw.system_prompt
-    elif isinstance(raw, dict):
-        model = raw.get("model")
-        profile = raw.get("profile")
-        negative = raw.get("negative", "")
-        system_prompt = raw.get("system_prompt", True)
-    else:
+        raw = raw.as_dict()
+    if not isinstance(raw, dict):
         raise InvalidTask("generation must be a JSON object")
+    model = raw.get("model")
+    profile = raw.get("profile")
+    negative = raw.get("negative", "")
+    system_prompt = raw.get("system_prompt", True)
+    visible_text = raw.get("visible_text", False)
+    seed = raw.get("seed")
+    if type(visible_text) is not bool:
+        raise InvalidTask("generation.visible_text must be a boolean")
+    if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xffffffff):
+        raise InvalidTask("generation.seed must be uint32")
 
     if not isinstance(model, str) or model not in GENERATION_MODELS:
         raise InvalidTask("generation.model is not supported")
@@ -380,6 +387,8 @@ def parse_generation(raw: object) -> Generation:
         model=model,
         profile=profile,
         negative=negative,
+        visible_text=visible_text,
+        seed=seed,
         system_prompt=system_prompt,
     )
 
@@ -437,6 +446,9 @@ class Task:
     chat_type: str = ""
     origin_group_id: str = ""
     origin_group_name: str = ""
+    prompt_source: str = "原文"
+    rendered_seed: int | None = None
+    preset_tags: tuple[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -473,6 +485,9 @@ class TaskSnapshot:
     chat_type: str = ""
     origin_group_id: str = ""
     origin_group_name: str = ""
+    prompt_source: str = "原文"
+    rendered_seed: int | None = None
+    preset_tags: tuple[str, str] | None = None
     # 审核展示用昵称：任务里的 requester 是 claim 专用对象，这里只带展示名。
     requester_name: str = ""
 
@@ -589,6 +604,9 @@ def _snapshot(task: Task) -> TaskSnapshot:
         chat_type=task.chat_type,
         origin_group_id=task.origin_group_id,
         origin_group_name=task.origin_group_name,
+        prompt_source=task.prompt_source,
+        rendered_seed=task.rendered_seed,
+        preset_tags=task.preset_tags,
         requester_name=(
             (task.requester.name or "") if task.requester is not None else ""
         ),
@@ -794,6 +812,7 @@ class BridgeTaskQueue:
         generation: Generation | dict[str, object] | None = None,
         *,
         requester_name: object = None,
+        prompt_source: str = "原文",
         require_online_worker: bool = False,
         owner_scope: str = "",
         needs_review: bool = False,
@@ -884,6 +903,7 @@ class BridgeTaskQueue:
                 created_wall=self._wall_clock(),
                 expires_at=now + self.task_timeout_seconds,
                 generation=parsed_generation,
+                prompt_source=prompt_source,
                 requester=build_requester(user_id, requester_name),
                 owner_scope=owner_scope,
                 needs_review=bool(needs_review),
@@ -921,16 +941,13 @@ class BridgeTaskQueue:
         worker_id = str(worker_id or "").strip()
         if not worker_id:
             raise InvalidTask("worker_id is required")
-        if capabilities is _CAPABILITIES_UNSET:
-            supports_structured = True
-            supports_asset_history = False
-        elif isinstance(capabilities, str):
-            supports_structured = capabilities == CAPABILITY_ANIME_PRESETS_V1
-            supports_asset_history = capabilities == CAPABILITY_ASSET_HISTORY_V1
-        else:
-            capability_set = set(capabilities or ())
-            supports_structured = CAPABILITY_ANIME_PRESETS_V1 in capability_set
-            supports_asset_history = CAPABILITY_ASSET_HISTORY_V1 in capability_set
+        internal = capabilities is _CAPABILITIES_UNSET
+        caps = {capabilities} if isinstance(capabilities, str) else set(
+            () if internal else (capabilities or ())
+        )
+        supports_structured = internal or CAPABILITY_ANIME_PRESETS_V1 in caps
+        supports_asset_history = CAPABILITY_ASSET_HISTORY_V1 in caps
+        supports_options = internal or "prompt_options_v1" in caps
         deadline = self._clock() + max(0.0, min(float(wait_seconds), 25.0))
 
         async with self._condition:
@@ -967,6 +984,9 @@ class BridgeTaskQueue:
                         if task.generation is not None and not supports_structured:
                             # 队首是新版结构化任务：无能力的客户端无任务可领。
                             # 不能跳过它去领后面的传统任务，否则 FIFO 被破坏。
+                            return None
+                        g = task.generation
+                        if g and (g.seed is not None or g.visible_text) and not supports_options:
                             return None
                         task.attempts += 1
                         task.status = RUNNING
@@ -1160,6 +1180,8 @@ class BridgeTaskQueue:
         result_path: Path,
         result_size: int,
         mime: str,
+        rendered_seed: int | None = None,
+        preset_tags: tuple[str, str] | None = None,
     ) -> Completion:
         async with self._condition:
             now = self._clock()
@@ -1196,6 +1218,8 @@ class BridgeTaskQueue:
                 raise InvalidTask("result size changed while saving")
 
             task.status = DONE
+            task.rendered_seed = rendered_seed
+            task.preset_tags = preset_tags
             task.result_path = result_path
             task.result_bytes = result_size
             task.result_mime = mime
@@ -1644,6 +1668,32 @@ class BridgeTaskQueue:
         if task.needs_review and task.review_state != REVIEW_APPROVED:
             return False
         return self._result_file_on_disk_locked(task, now_wall)
+
+    async def owner_prompt(
+        self, user_id: str, owner_scope: str, reference: str, *, origin: str | None = None,
+        completed_only: bool = False,
+    ) -> TaskSnapshot:
+        """读取保留期内的本人任务；续画还必须匹配会话及已可见的成图。"""
+        ref = reference.lower()
+        if ref != "latest" and not _TASK_REF_RE.fullmatch(ref):
+            raise TaskNotFound("invalid task reference")
+        async with self._condition:
+            self._reap_locked(self._clock())
+            matches = [
+                task for task in reversed(self._tasks.values())
+                if task.user_id == str(user_id) and task.owner_scope == owner_scope
+                and (origin is None or task.origin_umo == origin)
+                and (ref == "latest" or task.task_id.startswith(ref))
+                and (not completed_only or (
+                    task.status == DONE
+                    and (not task.needs_review or task.review_state == REVIEW_APPROVED)
+                ))
+            ]
+            if not matches:
+                raise TaskNotFound("task not found")
+            if ref != "latest" and len(matches) > 1:
+                raise AmbiguousTaskId("short task id is ambiguous")
+            return _snapshot(matches[0])
 
     async def resolve_download(
         self,

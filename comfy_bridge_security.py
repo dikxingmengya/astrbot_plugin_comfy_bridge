@@ -52,7 +52,7 @@ GENERATE_PARAM_HELP = (
     "用法：/文生图 [参数] <提示词> [-负面词]\n"
     "所有参数写在提示词前面，可组合。\n"
     "长参数：--model v4|v3.1|realvisxl；"
-    "--profile fast|fast-hands|hd-hands；--no-system（关闭系统质量词）。\n"
+    "--profile fast|fast-hands|hd-hands；--no-system（关闭系统质量词）；--visible-text（保留画面文字）。\n"
     "短开关：-v4 / -v31 / -realvisxl；"
     "-fast / -fast-hands / -hd-hands；-no-system。\n"
     "v4、v3.1 均支持 fast / fast-hands / hd-hands 三档；"
@@ -320,6 +320,7 @@ class GenerateCommand:
     model: str
     profile: str
     system_prompt: bool
+    visible_text: bool = False
 
 
 def build_generate_error(detail: str) -> str:
@@ -385,6 +386,10 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
         if body.startswith("--"):
             token, remainder = _first_token(body)
             assert token is not None
+            if token == "--visible-text":
+                set_value("visible_text", True, token)
+                body = remainder
+                continue
             if token == "--no-system":
                 set_value("system_prompt", False, token)
                 body = remainder
@@ -394,7 +399,7 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
                 value, remainder = _first_token(remainder)
                 if (
                     value is None
-                    or value == "--no-system"
+                    or value in {"--no-system", "--visible-text"}
                     or value in _LONG_VALUE_FLAGS
                     or value in _SHORT_FLAGS
                 ):
@@ -440,6 +445,7 @@ def parse_generate_command(message_str: object) -> GenerateCommand | None:
         model=model,
         profile=profile,
         system_prompt=bool(values["system_prompt"]),
+        visible_text=bool(values.get("visible_text")),
     )
 
 

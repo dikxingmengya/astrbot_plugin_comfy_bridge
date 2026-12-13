@@ -1060,6 +1060,20 @@ class BridgeServer:
         if not lease_id or not is_worker_id(worker_id):
             raise InvalidTask("X-Lease-Id and X-Worker-Id headers are required")
 
+        preset_tags = None
+        if "X-Preset-Positive" in request.headers and "X-Preset-Negative" in request.headers:
+            preset_tags = (request.headers["X-Preset-Positive"], request.headers["X-Preset-Negative"])
+            if any(len(tag) > 1024 or (tag and not tag.isprintable()) for tag in preset_tags):
+                raise InvalidTask("invalid preset tags")
+        seed_header = request.headers.get("X-Generation-Seed")
+        rendered_seed = None
+        if seed_header is not None:
+            if not seed_header.isascii() or not seed_header.isdigit() or len(seed_header) > 10:
+                raise InvalidTask("invalid generation seed")
+            rendered_seed = int(seed_header)
+            if rendered_seed > 0xffffffff:
+                raise InvalidTask("invalid generation seed")
+
         content_length = request.content_length
         if content_length is not None and content_length > self.max_upload_bytes:
             return _json_error(
@@ -1113,6 +1127,8 @@ class BridgeServer:
                 final_path,
                 size,
                 mime,
+                rendered_seed=rendered_seed,
+                preset_tags=preset_tags,
             )
             completed = not completion.duplicate
 

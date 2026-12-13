@@ -170,11 +170,23 @@
     "default": "",
     "hint": "每行一个 sender id（aiocqhttp 是 QQ 号，qq_official 是 OpenID）；多账号部署可写 适配器ID:sender 精确到某个账号。留空时只有 AstrBot 管理员可用 /生图授权。该列表只影响授权指令，不影响生图额度。"
   },
+  "prepare_command_prompt": {
+    "description": "用当前会话模型整理中文和句式提示词",
+    "type": "bool",
+    "default": true,
+    "hint": "手动指令会将需整理的正面或负面描述交给当前聊天模型，转换为英文绘图提示词。服务不可用时沿用原文。关闭可始终原样提交。"
+  },
+  "strict_ai_intent": {
+    "description": "限制 AI 生图为固定请求句式",
+    "type": "bool",
+    "default": false,
+    "hint": "默认由 Agent 根据上下文判断。开启后另行检查当前消息是否匹配直接生图句式。"
+  },
   "enable_ai_image_tool": {
     "description": "启用 AI 生图工具（LLM 工具 + Skill）",
     "type": "bool",
     "default": false,
-    "hint": "默认关闭以保证安全。开启后模型只能在白名单用户当前消息明确、直接要求生成/画图时调用 comfy_bridge_generate_image；仍需通过账号/用户白名单、明确意图、同一消息去重和服务/队列规则。任务完成会异步发送图片。"
+    "hint": "默认关闭以保证安全。开启后 Agent 按上下文选择生图技能，并根据工具返回的任务状态回复用户。插件校验白名单及队列限制，同一消息最多提交一次。图片异步投递。"
   },
   "enable_image_review": {
     "description": "启用生图人工审核（默认关闭）",

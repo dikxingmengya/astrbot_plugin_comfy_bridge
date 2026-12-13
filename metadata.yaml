@@ -137,7 +137,7 @@ desc: >
   桌面审核接口 GET /v1/review/pending 增加 platform / requester_id /
   requester_name / chat_type / group_id / group_name 字段，仍不含提示词、
   原始消息、凭据与绝对路径；旧的桌面端忽略未知字段，可先升级插件。
-version: v0.4.13
+version: v0.4.15
 author: Drest
 repo: https://github.com/dikxingmengya/astrbot_plugin_comfy_bridge
 short_desc: QQ 文生图桥：群/多账号独立白名单、人工/桌面审核、状态网页、QQ 素材完成卡片、AI 生图、原图下载与本机 ComfyUI

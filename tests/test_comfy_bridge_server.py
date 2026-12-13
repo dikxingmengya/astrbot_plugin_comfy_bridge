@@ -124,6 +124,9 @@ class ServerAuthAndBoundaryTests(unittest.IsolatedAsyncioTestCase):
             **AUTH,
             "X-Lease-Id": lease,
             "X-Worker-Id": "worker-test",
+            "X-Generation-Seed": "0",
+            "X-Preset-Positive": "quality",
+            "X-Preset-Negative": "blurry",
             "Content-Type": "image/png",
         }
         response = await self._post(
@@ -134,6 +137,7 @@ class ServerAuthAndBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(body["duplicate"])
         self.assertEqual(body["bytes"], len(PNG))
 
+        headers["X-Generation-Seed"] = "8"
         duplicate = await self._post(
             f"/v1/tasks/{task['task_id']}/result", data=PNG, headers=headers
         )
@@ -142,6 +146,8 @@ class ServerAuthAndBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         status = await self.queue.wait_result(task["task_id"], 0)
         self.assertEqual(status.status, "done")
+        self.assertEqual(status.rendered_seed, 0)
+        self.assertEqual(status.preset_tags, ("quality", "blurry"))
         self.assertTrue(status.result_path)
         self.assertTrue(Path(status.result_path).exists())
         # 幂等重传在预检阶段就被识别，不应再写第二份结果或遗留 .part。

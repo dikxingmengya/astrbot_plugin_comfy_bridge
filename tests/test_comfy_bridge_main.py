@@ -778,7 +778,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("https://", status[0].text)
         self.assertNotIn("OPENID-10001", status[0].text)
 
-    async def test_manual_and_ai_ack_pass_same_ui_links_shape(
+    async def test_only_manual_commands_send_ui_ack(
         self,
     ) -> None:
         self._enable_ui_links()
@@ -823,14 +823,9 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             result = await self.plugin.comfy_bridge_generate_image(
                 ai, prompt="一只猫"
             )
-        self.assertIsNone(result)
-        self.assertEqual(len(calls), 2)
-        ai_links = calls[1]["ack_links"]
-        self.assertIsNotNone(ai_links)
-        self.assertIn("/v1/ui/#t=", ai_links.status_url)
-        self.assertNotEqual(
-            manual_links.list_url, ai_links.list_url
-        )
+        self.assertIn("已排队", result)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(ai.stopped)
 
     async def test_qq_official_success_prefers_one_rich_card_and_keeps_original(
         self,
@@ -1358,8 +1353,8 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 event, prompt="一只猫"
             )
 
-        self.assertIsNone(result)
-        self.assertTrue(event.stopped)
+        self.assertIn("已排队", result)
+        self.assertFalse(event.stopped)
         self.assertEqual(len(self.plugin._queue._tasks), 1)
         task = next(iter(self.plugin._queue._tasks.values()))
         self.assertEqual(task.prompt, "一只猫")
@@ -1372,15 +1367,8 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task.generation.negative, "")
         self.assertTrue(task.generation.system_prompt)
 
-        # 只发一条受理；它不能声称生成完成。
-        self.assertEqual(len(event.sent), 1)
-        ack_text = "".join(
-            component.text
-            for component in event.sent[0].chain
-            if isinstance(component, FakePlain)
-        )
-        self.assertIn("已受理", ack_text)
-        self.assertNotIn("生图完成", ack_text)
+        ack.assert_not_awaited()
+        self.assertEqual(event.sent, [])
 
         # 同一原消息第二次调用不再排队。
         duplicate = await self.plugin.comfy_bridge_generate_image(
@@ -1396,152 +1384,84 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             for component in chain.chain
             if isinstance(component, FakePlain)
         ]
-        self.assertEqual(sum("已受理" in text for text in texts), 1)
+        self.assertEqual(sum("已受理" in text for text in texts), 0)
         self.assertTrue(any("生图完成" in text for text in texts))
         self.assertEqual(event.image_bytes, [PNG])
 
-    async def test_ai_tool_concurrent_calls_enqueue_once_with_blocking_ack(
-        self,
-    ) -> None:
-        self._configure_official_accounts(
-            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
-        )
+    async def test_agent_contextual_requests_deduplicate_during_enqueue(self):
         self.plugin._ai_image_enabled = True
         await self._register_worker()
-        event = FakeEvent(
-            "qq_official",
-            "OPENID-SAME",
-            "帮我画一只猫",
-            platform_id="QQBot",
-        )
+        event = FakeEvent("qq_official", "OPENID-10001", "给刚才的故事配张图")
         started = asyncio.Event()
         release = asyncio.Event()
-        ack_calls = 0
+        enqueue = self.plugin._enqueue_generation
 
-        async def blocking_ack(*_args, **_kwargs) -> bool:
-            nonlocal ack_calls
-            ack_calls += 1
+        async def delayed(*args, **kwargs):
             started.set()
             await release.wait()
-            return False
+            return await enqueue(*args, **kwargs)
 
-        with mock.patch.object(
-            bridge_main.comfy_bridge_menu, "send_task_ack", blocking_ack
-        ):
-            gather_task = asyncio.gather(
-                self.plugin.comfy_bridge_generate_image(
-                    event, prompt="一只猫"
-                ),
-                self.plugin.comfy_bridge_generate_image(
-                    event, prompt="一只猫"
-                ),
-            )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
-            await asyncio.sleep(0)
-            self.assertEqual(len(self.plugin._queue._tasks), 1)
-            self.assertEqual(ack_calls, 1)
-            self.assertTrue(
-                self.plugin._get_event_extra(
-                    event, bridge_main.AI_QUEUED_EXTRA_KEY, False
-                )
-            )
-            self.assertFalse(
-                self.plugin._get_event_extra(
-                    event, bridge_main.AI_INFLIGHT_EXTRA_KEY, False
-                )
-            )
+        with mock.patch.object(self.plugin, "_enqueue_generation", delayed):
+            first = asyncio.create_task(self.plugin.comfy_bridge_generate_image(event, "two cats"))
+            await asyncio.wait_for(started.wait(), 1)
+            duplicate = await self.plugin.comfy_bridge_generate_image(event, "two cats")
+            self.assertIn("正在提交", duplicate)
             release.set()
-            results = await asyncio.wait_for(gather_task, timeout=1.0)
-
-        self.assertEqual(len(self.plugin._queue._tasks), 1)
-        self.assertEqual(ack_calls, 1)
-        self.assertEqual(sum(result is None for result in results), 1)
-        self.assertEqual(
-            sum(
-                "未重复排队" in str(result)
-                for result in results
-            ),
-            1,
-        )
-        self.assertEqual(len(event.sent), 1)
-        self.assertIn("已受理", event.sent[0].chain[0].text)
-
-    async def test_ai_tool_cancel_during_ack_still_schedules_delivery(
-        self,
-    ) -> None:
-        self._configure_official_accounts(
-            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
-        )
-        self.plugin._ai_image_enabled = True
-        await self._register_worker()
-        event = FakeEvent(
-            "qq_official",
-            "OPENID-SAME",
-            "帮我画一只猫",
-            platform_id="QQBot",
-        )
-        started = asyncio.Event()
-        never = asyncio.Event()
-
-        async def blocking_ack(*_args, **_kwargs) -> bool:
-            started.set()
-            await never.wait()
-            return False
-
-        with mock.patch.object(
-            bridge_main.comfy_bridge_menu, "send_task_ack", blocking_ack
-        ):
-            call = asyncio.create_task(
-                self.plugin.comfy_bridge_generate_image(
-                    event, prompt="一只猫"
-                )
-            )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
-            self.assertEqual(len(self.plugin._queue._tasks), 1)
-            self.assertTrue(
-                self.plugin._get_event_extra(
-                    event, bridge_main.AI_QUEUED_EXTRA_KEY, False
-                )
-            )
-            self.assertFalse(
-                self.plugin._get_event_extra(
-                    event, bridge_main.AI_INFLIGHT_EXTRA_KEY, False
-                )
-            )
-            call.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await call
-
-        # ACK await 被取消后，已入队任务仍必须有异步投递任务。
+            self.assertIn("已排队", await first)
         self.assertEqual(len(self.plugin._delivery_tasks), 1)
-        again = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
-        )
-        self.assertIn("未重复排队", again)
-        self.assertEqual(len(self.plugin._queue._tasks), 1)
+
+    async def test_private_prompt_details_and_seeded_revision(self):
+        await self._register_worker()
+        self.plugin._ai_image_enabled = True
+        event = FakeEvent("qq_official", "OPENID-10001", "/生图 --visible-text 写着 MOON 的蓝伞 -watermark")
+        _ = [r async for r in self.plugin.generate_image(event)]
         task = next(iter(self.plugin._queue._tasks.values()))
-        claim = await self.plugin._queue.claim("worker-test", 0)
-        assert claim is not None
-        path = self.tmp_path / "cancelled-ack.png"
+        self.assertTrue(task.generation.visible_text)
+        self.assertIn("整理失败", task.prompt_source)
+        self.assertIsNone(await self.plugin._queue.claim("old", 0, ["anime_presets_v1"]))
+        claim = await self.plugin._queue.claim("worker-test", 0, ["anime_presets_v1", "prompt_options_v1"])
+        path = self.tmp_path / "base.png"
         path.write_bytes(PNG)
-        await self.plugin._queue.complete(
-            task.task_id,
-            claim.lease_id,
-            "worker-test",
-            path,
-            len(PNG),
-            "image/png",
-        )
-        await asyncio.gather(*list(self.plugin._delivery_tasks))
-        self.assertTrue(
-            any(
-                "生图完成" in component.text
-                for chain in event.sent
-                for component in chain.chain
-                if isinstance(component, FakePlain)
-            )
-        )
-        self.assertEqual(event.image_bytes, [PNG])
+        await self.plugin._queue.complete(task.task_id, claim.lease_id, "worker-test", path,
+                                          len(PNG), "image/png", rendered_seed=0,
+                                          preset_tags=("quality", "blurry"))
+        await asyncio.gather(*self.plugin._delivery_tasks)
+        event.message_str = "/生图状态 详情"
+        detail = [r.text async for r in self.plugin.image_status(event)][0]
+        self.assertIn("实际正面词：quality, 写着 MOON 的蓝伞", detail)
+        self.assertIn("实际种子：0", detail)
+        with mock.patch.object(event, "is_private_chat", return_value=False):
+            message = [r.text async for r in self.plugin.image_status(event)][0]
+            self.assertNotIn("MOON", message)
+        self.assertIn(task.task_id, await self.plugin.comfy_bridge_get_edit_source(event))
+        other = FakeEvent("qq_official", "OPENID-10001", "把蓝色改为红色")
+        with mock.patch.object(FakeEvent, "unified_msg_origin", "other-group"):
+            self.assertNotIn(task.task_id, await self.plugin.comfy_bridge_get_edit_source(other))
+            self.assertIn("未受理", await self.plugin.comfy_bridge_generate_image(
+                other, "red umbrella", base_task=task.task_id))
+        reply = await self.plugin.comfy_bridge_generate_image(
+            other, "red umbrella reading MOON", base_task=task.task_id)
+        self.assertIn("已排队", reply)
+        revised = list(self.plugin._queue._tasks.values())[-1]
+        self.assertEqual(revised.generation.negative, "watermark")
+        self.assertTrue(revised.generation.visible_text)
+        self.assertEqual(revised.generation.seed, 0)
+        self.assertEqual(revised.generation.model, task.generation.model)
+        self.assertEqual(revised.generation.profile, task.generation.profile)
+        self.assertEqual(task.prompt, "写着 MOON 的蓝伞")
+
+    async def test_command_translates_only_sentence_fields_before_enqueue(self):
+        self.context.get_current_chat_provider_id = mock.AsyncMock(return_value="chat")
+        response = SimpleNamespace(completion_text='{"prompt":"two cats under a blue umbrella"}')
+        self.context.llm_generate = mock.AsyncMock(return_value=response)
+        await self._register_worker()
+        event = FakeEvent("qq_official", "OPENID-10001", "/生图 两只猫躲在蓝伞下 -watermark")
+        replies = [reply async for reply in self.plugin.generate_image(event)]
+        task = next(iter(self.plugin._queue._tasks.values()))
+        self.assertEqual(task.prompt, "two cats under a blue umbrella")
+        self.assertEqual(task.generation.negative, "watermark")
+        self.context.get_current_chat_provider_id.assert_awaited_once_with(event.unified_msg_origin)
+        self.assertTrue(replies)
 
     async def test_ai_tool_enqueue_failure_releases_inflight_for_retry(
         self,
@@ -1580,7 +1500,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             retried = await self.plugin.comfy_bridge_generate_image(
                 event, prompt="一只猫"
             )
-        self.assertIsNone(retried)
+        self.assertIn("已排队", retried)
         self.assertEqual(len(self.plugin._queue._tasks), 1)
         self.assertTrue(
             self.plugin._get_event_extra(
@@ -1592,46 +1512,6 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 event, bridge_main.AI_INFLIGHT_EXTRA_KEY, True
             )
         )
-
-    async def test_ai_tool_ack_failure_after_enqueue_cannot_requeue(
-        self,
-    ) -> None:
-        self._configure_official_accounts(
-            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
-        )
-        self.plugin._ai_image_enabled = True
-        await self._register_worker()
-        event = FakeEvent(
-            "qq_official",
-            "OPENID-SAME",
-            "帮我画一只猫",
-            platform_id="QQBot",
-        )
-
-        async def failing_ack(*_args, **_kwargs) -> bool:
-            raise RuntimeError("ACK-NETWORK-FAILURE")
-
-        with mock.patch.object(
-            bridge_main.comfy_bridge_menu, "send_task_ack", failing_ack
-        ):
-            first = await self.plugin.comfy_bridge_generate_image(
-                event, prompt="一只猫"
-            )
-        self.assertIsNone(first)
-        self.assertEqual(len(self.plugin._queue._tasks), 1)
-        self.assertTrue(
-            self.plugin._get_event_extra(
-                event, bridge_main.AI_QUEUED_EXTRA_KEY, False
-            )
-        )
-        self.assertEqual(len(event.sent), 1)
-        self.assertIn("已受理", event.sent[0].chain[0].text)
-
-        again = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
-        )
-        self.assertIn("未重复排队", again)
-        self.assertEqual(len(self.plugin._queue._tasks), 1)
 
     async def test_ai_tool_structured_args_and_realvisxl_default(self) -> None:
         self._configure_official_accounts(
@@ -1670,8 +1550,8 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 prompt="写实少女",
                 model="realvisxl",
             )
-        self.assertIsNone(structured)
-        self.assertIsNone(realvis)
+        self.assertIn("已排队", structured)
+        self.assertIn("已排队", realvis)
 
         tasks = {
             task.prompt: task for task in self.plugin._queue._tasks.values()
@@ -1742,6 +1622,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 }
             ]
         )
+        self.plugin.config["strict_ai_intent"] = True
         implicit = await self.plugin.comfy_bridge_generate_image(
             FakeEvent(
                 "qq_official",
@@ -1835,8 +1716,8 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         result = await self.plugin.comfy_bridge_generate_image(
             event_a, prompt="一只猫"
         )
-        self.assertIsNone(result)
-        self.assertEqual(len(api_a.calls), 1)
+        self.assertIn("已排队", result)
+        self.assertEqual(len(api_a.calls), 0)
         self.assertEqual(event_a.sent, [])
         self.assertEqual(api_b.calls, [])
         task = next(iter(self.plugin._queue._tasks.values()))
@@ -1856,7 +1737,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(task.task_id[:8], list_b)
 
         await self._complete_current_task(payload=_real_png())
-        self.assertEqual(len(api_a.calls), 2)  # 已受理 + 完成卡片
+        self.assertEqual(len(api_a.calls), 1)
         self.assertEqual(api_b.calls, [])
         self.assertEqual(event_a.sent, [])
         self.assertEqual(event_b.sent, [])
@@ -3425,7 +3306,7 @@ class ReviewFlowTests(unittest.IsolatedAsyncioTestCase):
         result = await self.plugin.comfy_bridge_generate_image(
             normal, prompt="一只猫"
         )
-        self.assertIsNone(result)
+        self.assertIn("已排队", result)
         task = self._task()
         self.assertTrue(task.needs_review)
         self.assertEqual(task.review_state, "")
