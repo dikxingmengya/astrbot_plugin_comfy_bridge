@@ -75,6 +75,31 @@ def _short_user_text(value: object, limit: int = 32) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
+# 动漫/写实底模只认英文标签：中文留在提示词里等于噪声，会画出与描述无关的图。
+# 这里只做「有没有中文」的判断，真正的翻译由调用方交给会话模型完成。
+_CJK_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+)
+
+
+def contains_cjk(value: object) -> bool:
+    """文本里是否含中日韩字符（含全角标点之外的表意文字与假名/谚文）。"""
+
+    return bool(_CJK_RE.search(str(value or "")))
+
+
+def needs_prompt_rewrite(value: object) -> bool:
+    """该字段是否需要改写成英文标签：含 CJK，或某个逗号分段超过 4 个词。"""
+
+    text = str(value or "")
+    if not text.strip():
+        return False
+    if contains_cjk(text):
+        return True
+    return any(len(part.split()) >= 5 for part in text.split(","))
+
+
+
 def build_usage_hint(command: str) -> str:
     """返回可手动发送的用法指令，例如 ``/生图用法 ? 文生图``。"""
 

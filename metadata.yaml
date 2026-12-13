@@ -137,7 +137,12 @@ desc: >
   桌面审核接口 GET /v1/review/pending 增加 platform / requester_id /
   requester_name / chat_type / group_id / group_name 字段，仍不含提示词、
   原始消息、凭据与绝对路径；旧的桌面端忽略未知字段，可先升级插件。
-version: v0.4.15
+  v0.4.16 修复中文提示词直达底模：AI 工具（comfy_bridge_generate_image）在入队前
+  先尝试用会话模型把中文/长句整理成英文标签，整理不可用时直接返回「提示词必须
+  是英文标签」让 Agent 用英文重试，不再把中文塞给只认英文的动漫/写实底模（否则
+  画出的图与描述无关）；英文提示词原样提交，来源标记为「原文/已整理」并可在
+  /生图状态 详情 里核对。Skill 与工具说明同步强调英文要求；手动 /文生图 行为不变。
+version: v0.4.16
 author: Drest
 repo: https://github.com/dikxingmengya/astrbot_plugin_comfy_bridge
 short_desc: QQ 文生图桥：群/多账号独立白名单、人工/桌面审核、状态网页、QQ 素材完成卡片、AI 生图、原图下载与本机 ComfyUI

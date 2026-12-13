@@ -821,7 +821,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             bridge_main.comfy_bridge_menu, "send_task_ack", fake_ack
         ):
             result = await self.plugin.comfy_bridge_generate_image(
-                ai, prompt="一只猫"
+                ai, prompt="a cat"
             )
         self.assertIn("已排队", result)
         self.assertEqual(len(calls), 1)
@@ -1326,6 +1326,75 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("等待 1", status_a)
         self.assertIn("等待 1", status_b)
 
+    async def test_ai_tool_rejects_chinese_prompt_without_translator(self) -> None:
+        """没有可用翻译模型时，中文提示词必须被拒绝，不能塞给只认英文的底模。"""
+
+        self._configure_official_accounts(
+            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
+        )
+        self.plugin._ai_image_enabled = True
+        await self._register_worker()
+        event = FakeEvent(
+            "qq_official", "OPENID-SAME", "帮我画一只猫", platform_id="QQBot"
+        )
+        self.context.get_current_chat_provider_id = mock.AsyncMock(
+            side_effect=RuntimeError("no provider")
+        )
+
+        rejected = await self.plugin.comfy_bridge_generate_image(
+            event, prompt="一位白色长发的少女坐在床边"
+        )
+        self.assertIn("必须是英文标签", rejected)
+        self.assertEqual(len(self.plugin._queue._tasks), 0)
+        # 这次没有入队，所以允许用英文重试；重试成功后才锁定去重。
+        self.assertFalse(
+            self.plugin._get_event_extra(event, bridge_main.AI_QUEUED_EXTRA_KEY, False)
+        )
+        self.assertFalse(
+            self.plugin._get_event_extra(event, bridge_main.AI_INFLIGHT_EXTRA_KEY, False)
+        )
+        retried = await self.plugin.comfy_bridge_generate_image(
+            event, prompt="1girl, long white hair, sitting on a bed"
+        )
+        self.assertIn("已排队", retried)
+        task = next(iter(self.plugin._queue._tasks.values()))
+        self.assertEqual(task.prompt, "1girl, long white hair, sitting on a bed")
+        self.assertEqual(task.prompt_source, "原文")
+
+    async def test_ai_tool_translates_chinese_prompt_before_enqueue(self) -> None:
+        """能翻译时把中文整理成英文标签再入队，并把来源标记为「已整理」。"""
+
+        self._configure_official_accounts(
+            [{"platform_id": "QQBot", "user_openids": "OPENID-SAME"}]
+        )
+        self.plugin._ai_image_enabled = True
+        await self._register_worker()
+        self.context.get_current_chat_provider_id = mock.AsyncMock(return_value="chat")
+        self.context.llm_generate = mock.AsyncMock(
+            return_value=SimpleNamespace(
+                completion_text=(
+                    '{"prompt": "1girl, long white hair, sitting by a bed, '
+                    'warm sunlight, cozy room", "negative": "blurry, low quality"}'
+                )
+            )
+        )
+        event = FakeEvent(
+            "qq_official", "OPENID-SAME", "帮我画一只猫", platform_id="QQBot"
+        )
+
+        result = await self.plugin.comfy_bridge_generate_image(
+            event,
+            prompt="白色长发的少女坐在床边，室内阳光温暖",
+            negative="模糊，低质量",
+        )
+        self.assertIn("已排队", result)
+        task = next(iter(self.plugin._queue._tasks.values()))
+        self.assertTrue(task.prompt.startswith("1girl, long white hair"))
+        assert task.generation is not None
+        self.assertEqual(task.generation.negative, "blurry, low quality")
+        self.assertEqual(task.prompt_source, "已整理")
+        self.context.llm_generate.assert_awaited_once()
+
     async def test_ai_tool_success_defaults_dedupes_and_returns_ack_once(
         self,
     ) -> None:
@@ -1350,14 +1419,14 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             bridge_main.comfy_bridge_menu, "send_task_ack", ack
         ):
             result = await self.plugin.comfy_bridge_generate_image(
-                event, prompt="一只猫"
+                event, prompt="a cat"
             )
 
         self.assertIn("已排队", result)
         self.assertFalse(event.stopped)
         self.assertEqual(len(self.plugin._queue._tasks), 1)
         task = next(iter(self.plugin._queue._tasks.values()))
-        self.assertEqual(task.prompt, "一只猫")
+        self.assertEqual(task.prompt, "a cat")
         self.assertEqual(task.owner_scope, "qq_official:QQBot")
         assert task.generation is not None
         self.assertEqual(task.generation.model, GENERATION_MODEL_ANIMAGINE_V4)
@@ -1372,7 +1441,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
 
         # 同一原消息第二次调用不再排队。
         duplicate = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
+            event, prompt="a cat"
         )
         self.assertIn("未重复排队", duplicate)
         self.assertEqual(len(self.plugin._queue._tasks), 1)
@@ -1481,7 +1550,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             bridge_main.comfy_bridge_menu, "send_task_ack", ack
         ):
             offline = await self.plugin.comfy_bridge_generate_image(
-                event, prompt="一只猫"
+                event, prompt="a cat"
             )
             self.assertIn("桌面工作器离线", offline)
             self.assertEqual(len(self.plugin._queue._tasks), 0)
@@ -1498,7 +1567,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
 
             await self._register_worker()
             retried = await self.plugin.comfy_bridge_generate_image(
-                event, prompt="一只猫"
+                event, prompt="a cat"
             )
         self.assertIn("已排队", retried)
         self.assertEqual(len(self.plugin._queue._tasks), 1)
@@ -1535,8 +1604,8 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                     "帮我画一只蓝色头发的少女",
                     platform_id="QQBot",
                 ),
-                prompt="blue-haired 少女",
-                negative="模糊,低质量",
+                prompt="blue-haired girl",
+                negative="blurry, low quality",
                 model="v3.1",
                 profile="hd-hands",
             )
@@ -1547,7 +1616,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                     "生成一张写实少女",
                     platform_id="QQBot",
                 ),
-                prompt="写实少女",
+                prompt="realistic young woman",
                 model="realvisxl",
             )
         self.assertIn("已排队", structured)
@@ -1556,16 +1625,16 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         tasks = {
             task.prompt: task for task in self.plugin._queue._tasks.values()
         }
-        generation = tasks["blue-haired 少女"].generation
+        generation = tasks["blue-haired girl"].generation
         assert generation is not None
         self.assertEqual(
             generation.model, GENERATION_MODEL_ANIMAGINE_V31
         )
         self.assertEqual(generation.profile, GENERATION_PROFILE_HD_HANDS)
-        self.assertEqual(generation.negative, "模糊,低质量")
+        self.assertEqual(generation.negative, "blurry, low quality")
         self.assertTrue(generation.system_prompt)
 
-        real_generation = tasks["写实少女"].generation
+        real_generation = tasks["realistic young woman"].generation
         assert real_generation is not None
         self.assertEqual(real_generation.model, GENERATION_MODEL_REALVISXL)
         self.assertEqual(real_generation.profile, GENERATION_PROFILE_FAST)
@@ -1577,7 +1646,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 "帮我画一只猫",
                 platform_id="QQBot",
             ),
-            prompt="一只猫",
+            prompt="a cat",
             model="realvisxl",
             profile="hd-hands",
         )
@@ -1594,7 +1663,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             platform_id="QQBot",
         )
         disabled = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
+            event, prompt="a cat"
         )
         self.assertIn("AI 生图工具未开启", disabled)
         self.assertEqual(len(self.plugin._queue._tasks), 0)
@@ -1609,7 +1678,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         unauthorized = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
+            event, prompt="a cat"
         )
         self.assertIn("没有使用生图功能的权限", unauthorized)
         self.assertEqual(len(self.plugin._queue._tasks), 0)
@@ -1630,14 +1699,14 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
                 "生图怎么用",
                 platform_id="QQBot",
             ),
-            prompt="一只猫",
+            prompt="a cat",
         )
         self.assertIn("没有明确、直接的生图请求", implicit)
         self.assertEqual(len(self.plugin._queue._tasks), 0)
 
         # 显式请求但桌面工作器离线：保持统一离线规则，不创建任务。
         offline = await self.plugin.comfy_bridge_generate_image(
-            event, prompt="一只猫"
+            event, prompt="a cat"
         )
         self.assertIn("桌面工作器离线", offline)
         self.assertEqual(len(self.plugin._queue._tasks), 0)
@@ -1714,7 +1783,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         )
 
         result = await self.plugin.comfy_bridge_generate_image(
-            event_a, prompt="一只猫"
+            event_a, prompt="a cat"
         )
         self.assertIn("已排队", result)
         self.assertEqual(len(api_a.calls), 0)
@@ -2137,6 +2206,7 @@ class MainPluginTests(unittest.IsolatedAsyncioTestCase):
         assert task.generation is not None
         self.assertEqual(task.generation.model, GENERATION_MODEL_ANIMAGINE_V31)
         self.assertEqual(task.generation.profile, GENERATION_PROFILE_HD_HANDS)
+        # 手动指令没有可用的翻译模型时按原文提交，负面词保持用户原样。
         self.assertEqual(task.generation.negative, "模糊,低质量")
         self.assertFalse(task.generation.system_prompt)
 
@@ -3259,7 +3329,7 @@ class ReviewFlowTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._ai_image_enabled = True
         result = await self.plugin.comfy_bridge_generate_image(
             FakeEvent("qq_official", "OPENID-10001", "帮我画一只猫"),
-            prompt="一只猫",
+            prompt="a cat",
         )
         self.assertIn("审核私聊目标配置无效", result)
         self.assertEqual(list(self.plugin._queue._tasks.values()), [])
@@ -3304,7 +3374,7 @@ class ReviewFlowTests(unittest.IsolatedAsyncioTestCase):
 
         normal = FakeEvent("qq_official", "OPENID-10001", "帮我画一只猫")
         result = await self.plugin.comfy_bridge_generate_image(
-            normal, prompt="一只猫"
+            normal, prompt="a cat"
         )
         self.assertIn("已排队", result)
         task = self._task()
@@ -3329,7 +3399,7 @@ class ReviewFlowTests(unittest.IsolatedAsyncioTestCase):
 
         admin = FakeEvent("qq_official", "OPENID-10001", "帮我画一只猫")
         admin.is_admin = lambda: True
-        await self.plugin.comfy_bridge_generate_image(admin, prompt="一只狗")
+        await self.plugin.comfy_bridge_generate_image(admin, prompt="a dog")
         tasks = list(self.plugin._queue._tasks.values())
         self.assertEqual(len(tasks), 2)
         self.assertFalse(tasks[1].needs_review)

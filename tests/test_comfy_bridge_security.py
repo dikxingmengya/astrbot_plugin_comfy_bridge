@@ -16,12 +16,14 @@ from astrbot_plugin_comfy_bridge.comfy_bridge_security import (  # noqa: E402
     build_generate_error,
     build_usage_hint,
     build_usage_index,
+    contains_cjk,
     detect_image_mime,
     extract_prompt,
     is_loopback_host,
     is_loopback_url,
     is_status_command,
     is_user_allowed,
+    needs_prompt_rewrite,
     official_account_allowed,
     parse_capabilities,
     parse_generate_command,
@@ -34,6 +36,30 @@ from astrbot_plugin_comfy_bridge.comfy_bridge_security import (  # noqa: E402
 )
 
 TOKEN = "0123456789abcdef0123456789abcdef"
+
+
+class PromptLanguageTests(unittest.TestCase):
+    """底模只认英文：中文/长句必须先被识别出来再整理。"""
+
+    def test_contains_cjk_detects_chinese_japanese_and_hangul(self) -> None:
+        self.assertTrue(contains_cjk("一只白猫"))
+        self.assertTrue(contains_cjk("blue-haired 少女"))
+        self.assertTrue(contains_cjk("ねこ"))
+        self.assertTrue(contains_cjk("고양이"))
+        self.assertFalse(contains_cjk("1girl, white hair, playing piano"))
+        self.assertFalse(contains_cjk(""))
+        self.assertFalse(contains_cjk(None))
+        # 全角标点不算文字，不需要翻译。
+        self.assertFalse(contains_cjk("cat，dog"))
+
+    def test_needs_prompt_rewrite_covers_cjk_and_long_prose(self) -> None:
+        self.assertTrue(needs_prompt_rewrite("一只白猫"))
+        self.assertTrue(
+            needs_prompt_rewrite("a cat sitting on a windowsill looking outside")
+        )
+        self.assertFalse(needs_prompt_rewrite("1girl, white hair, smile"))
+        self.assertFalse(needs_prompt_rewrite(""))
+        self.assertFalse(needs_prompt_rewrite("   "))
 
 
 class WhitelistTests(unittest.TestCase):

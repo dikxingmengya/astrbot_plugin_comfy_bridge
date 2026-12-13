@@ -184,6 +184,8 @@ from .comfy_bridge_security import (
     build_usage_hint,
     build_usage_index,
     clean_error_text,
+    contains_cjk,
+    needs_prompt_rewrite,
     parse_download_request,
     parse_generate_command,
     parse_list_page_request,
@@ -721,31 +723,45 @@ class ComfyBridgePlugin(Star):
 
     # ------------------------------------------------------------------ commands
 
-    async def _prepare_command_prompt(
-        self, event: AstrMessageEvent, parsed: GenerateCommand
-    ) -> tuple[GenerateCommand, str]:
+    async def _rewrite_prompt_text(
+        self,
+        event: AstrMessageEvent,
+        *,
+        prompt: str,
+        negative: str,
+        model: str,
+    ) -> tuple[str, str, str]:
+        """把中文/长句描述整理成英文标签；返回 ``(prompt, negative, 说明)``。
+
+        动漫与写实底模都只认英文：中文留在提示词里会被当成噪声，画出的图和描述
+        无关。这里交给当前会话的聊天模型翻译，失败或未启用时原样返回，由调用方
+        决定是拒绝还是按原文提交。``说明`` 会成为任务的 ``prompt_source``。
+        """
+
         if not _as_bool(_cfg(self.config, "prepare_command_prompt", True), True):
-            return parsed, "原文"
+            return prompt, negative, "原文"
 
-        def needs_rewrite(text: str) -> bool:
-            return bool(re.search(r"[\u3400-\u9fff]", text)) or any(
-                len(part.split()) >= 5 for part in text.split(",")
-            )
-
-        original = {"prompt": parsed.prompt, "negative": parsed.negative}
-        fields = {key: value for key, value in original.items() if needs_rewrite(value)}
+        original = {"prompt": prompt, "negative": negative}
+        fields = {
+            key: value
+            for key, value in original.items()
+            if needs_prompt_rewrite(value)
+        }
         if not fields:
-            return parsed, "原文"
+            return prompt, negative, "原文"
         budget = self._max_prompt_chars - sum(
             len(value) for key, value in original.items() if key not in fields
         )
         style = (
-            "concise English photographic descriptions" if parsed.model == "realvisxl"
+            "concise English photographic descriptions"
+            if model == "realvisxl"
             else "short comma-separated English anime image tags"
         )
         try:
             async with asyncio.timeout(25):
-                provider = await self.context.get_current_chat_provider_id(event.unified_msg_origin)
+                provider = await self.context.get_current_chat_provider_id(
+                    event.unified_msg_origin
+                )
                 response = await self.context.llm_generate(
                     chat_provider_id=provider,
                     system_prompt=(
@@ -762,13 +778,37 @@ class ComfyBridgePlugin(Star):
                 raise ValueError("unexpected fields")
             if not all(isinstance(v, str) and v.strip() for v in values.values()):
                 raise ValueError("invalid prompt")
-            prepared = replace(parsed, **{k: v.strip() for k, v in values.items()})
-            if len(prepared.prompt) + len(prepared.negative) > self._max_prompt_chars:
+            prepared_prompt = (
+                values["prompt"].strip() if "prompt" in fields else prompt
+            )
+            prepared_negative = (
+                values["negative"].strip() if "negative" in fields else negative
+            )
+            if (
+                len(prepared_prompt) + len(prepared_negative)
+                > self._max_prompt_chars
+            ):
                 raise ValueError("prompt too long")
-            return prepared, "已整理"
-        except Exception as exc:
-            logger.warning("[comfy_bridge] 提示词整理不可用，沿用原文（%s）", type(exc).__name__)
-            return parsed, "整理失败，沿用原文"
+            return prepared_prompt, prepared_negative, "已整理"
+        except Exception as exc:  # noqa: BLE001 - 整理失败只降级，不阻断
+            logger.warning(
+                "[comfy_bridge] 提示词整理不可用，沿用原文（%s）",
+                type(exc).__name__,
+            )
+            return prompt, negative, "整理失败，沿用原文"
+
+    async def _prepare_command_prompt(
+        self, event: AstrMessageEvent, parsed: GenerateCommand
+    ) -> tuple[GenerateCommand, str]:
+        prompt, negative, source = await self._rewrite_prompt_text(
+            event,
+            prompt=parsed.prompt,
+            negative=parsed.negative,
+            model=parsed.model,
+        )
+        if source == "原文":
+            return parsed, source
+        return replace(parsed, prompt=prompt, negative=negative), source
 
     @filter.command("文生图", alias={"生图"})
     async def generate_image(self, event: AstrMessageEvent):
@@ -902,12 +942,14 @@ class ComfyBridgePlugin(Star):
         base_task: str = "",
     ) -> str:
         """按 comfy-bridge-image Skill 为当前会话提交图片，并依据返回状态自然回复用户。
-        结合上下文自主判断生图意图，将中文或句子翻译为精简英文画面描述，保留数量、
+        结合上下文自主判断生图意图，把中文或句子翻译成精简英文画面描述，保留数量、
         动作、空间关系和排除项。动漫用英文标签，写实用英文摄影描述。图片异步投递。
+        prompt / negative 必须是英文；插件会尝试自动翻译，翻译不可用时返回
+        “提示词必须是英文标签”，此时请自己改写成英文后重新调用，不要原样重试。
 
         Args:
-            prompt(string): 最终正面提示词；可基于用户原话重写/翻译/补充，不要带 /文生图 前缀。
-            negative(string): 可选负面词；续画省略时继承来源，传空字符串可清空。
+            prompt(string): 最终正面提示词，必须是英文（动漫：逗号分隔标签；写实：简短英文描述）；可基于用户原话重写/补充，不要带 /文生图 前缀。
+            negative(string): 可选英文负面词；续画省略时继承来源，传空字符串可清空。
             model(string): 可选 v4、v3.1 或 realvisxl，默认 v4；动漫优先 v4/v3.1，写实优先 realvisxl。
             base_task(string): 续画时填来源工具返回的完整编号；提交修改后的完整正负词，自动沿用原模型、档位及种子。
             visible_text(boolean): 画面明确要求可读文字时传 true，例如招牌、题字。
@@ -936,12 +978,6 @@ class ComfyBridgePlugin(Star):
         negative_text = str(negative or "").strip()
         if not prompt_text and not negative_text:
             return "未受理：提示词不能为空。"
-        total_chars = len(prompt_text) + len(negative_text)
-        if total_chars > self._max_prompt_chars:
-            return (
-                f"未受理：提示词太长（正负合计 {total_chars} 字符），"
-                f"最多 {self._max_prompt_chars} 字符。"
-            )
 
         model_value = str(model or "").strip().lower() or "v4"
         if model_value not in _MODEL_WIRE:
@@ -955,35 +991,57 @@ class ComfyBridgePlugin(Star):
             elif profile_value != "fast":
                 return "未受理：realvisxl 只支持 fast 档。"
 
+        # 续画先取来源：来源的 negative / 模型 / 档位 / 种子可能覆盖入参。
+        seed = None
+        system_prompt = True
+        wire_model = _MODEL_WIRE[model_value]
+        wire_profile = _PROFILE_WIRE[profile_value]
+        if base_task:
+            try:
+                base = await self._queue.owner_prompt(
+                    event.get_sender_id(), self._owner_scope(event), base_task,
+                    origin=event.unified_msg_origin, completed_only=True,
+                )
+            except (TaskNotFound, AmbiguousTaskId):
+                return "未受理：来源图片不存在、编号不唯一或已过期。"
+            if base.rendered_seed is None or base.generation is None:
+                return "未受理：来源图片缺少预设或实际种子。"
+            if negative is None:
+                negative_text = base.generation.negative
+            if visible_text is None:
+                visible_text = base.generation.visible_text
+            seed = base.rendered_seed
+            wire_model = base.generation.model
+            wire_profile = base.generation.profile
+            system_prompt = base.generation.system_prompt
+
+        # 底模只认英文标签：中文/长句先交给会话模型整理；整理后仍是中文就拒绝，
+        # 让 Agent 用英文重写后重试，而不是把中文塞给模型画出无关的图。
+        prompt_text, negative_text, prompt_source = await self._rewrite_prompt_text(
+            event,
+            prompt=prompt_text,
+            negative=negative_text,
+            model=model_value,
+        )
+        if contains_cjk(prompt_text) or contains_cjk(negative_text):
+            return (
+                "未受理：生图模型的提示词必须是英文标签，当前内容仍含中文。"
+                "请把画面描述改写成英文（Danbooru 风格的逗号分隔标签，"
+                "写实模型用简短英文句子）后重新调用本工具；"
+                "不要把中文原样再次提交，也不要跳过生图。"
+            )
+        total_chars = len(prompt_text) + len(negative_text)
+        if total_chars > self._max_prompt_chars:
+            return (
+                f"未受理：提示词太长（正负合计 {total_chars} 字符），"
+                f"最多 {self._max_prompt_chars} 字符。"
+            )
+
         # 在任何 await 之前同步占住本事件的 in-flight 标记。这样两个并发
         # 工具调用不可能都通过 guard；guard/set 之间没有 await。
         self._set_event_extra(event, AI_INFLIGHT_EXTRA_KEY, True)
         task = None
         try:
-            seed = None
-            system_prompt = True
-            wire_model = _MODEL_WIRE[model_value]
-            wire_profile = _PROFILE_WIRE[profile_value]
-            if base_task:
-                try:
-                    base = await self._queue.owner_prompt(
-                        event.get_sender_id(), self._owner_scope(event), base_task,
-                        origin=event.unified_msg_origin, completed_only=True,
-                    )
-                except (TaskNotFound, AmbiguousTaskId):
-                    return "未受理：来源图片不存在、编号不唯一或已过期。"
-                if base.rendered_seed is None or base.generation is None:
-                    return "未受理：来源图片缺少预设或实际种子。"
-                if negative is None:
-                    negative_text = base.generation.negative
-                if visible_text is None:
-                    visible_text = base.generation.visible_text
-                if len(prompt_text) + len(negative_text) > self._max_prompt_chars:
-                    return f"未受理：续画提示词合计超过 {self._max_prompt_chars} 字符。"
-                seed = base.rendered_seed
-                wire_model = base.generation.model
-                wire_profile = base.generation.profile
-                system_prompt = base.generation.system_prompt
             task = await self._enqueue_generation(
                 event,
                 prompt=prompt_text,
@@ -991,9 +1049,10 @@ class ComfyBridgePlugin(Star):
                 model=wire_model,
                 profile=wire_profile,
                 system_prompt=system_prompt,
+                owner_scope=self._owner_scope(event),
+                prompt_source=prompt_source,
                 seed=seed,
                 visible_text=bool(visible_text),
-                owner_scope=self._owner_scope(event),
             )
         except InvalidTask:
             return "未受理：提示词为空或格式不合法。"
